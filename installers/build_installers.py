@@ -560,6 +560,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--linux-only", action="store_true")
     parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument(
+        "--include-stubs",
+        action="store_true",
+        help="Also emit local Windows/macOS downloader stubs (disabled by default to avoid AV false positives)",
+    )
     args = parser.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -587,7 +592,7 @@ def main() -> None:
     build_linux_elf_installer(linux_path, skip_build=args.skip_build)
     print("Linux universal installer:", linux_path, linux_path.stat().st_size, "bytes")
 
-    if not args.linux_only:
+    if args.include_stubs and not args.linux_only:
         exe_path = OUT_DIR / WINDOWS_EXE_NAME
         dmg_path = OUT_DIR / MACOS_DMG_NAME
         build_windows_exe(exe_path)
@@ -597,6 +602,11 @@ def main() -> None:
         subprocess.run(["file", str(exe_path), str(dmg_path), str(linux_path)], check=True)
         subprocess.run(["bsdtar", "-tvf", str(iso_check_path)], check=True)
         iso_check_path.unlink(missing_ok=True)
+    else:
+        for stub_name in (WINDOWS_EXE_NAME, MACOS_DMG_NAME):
+            stub_path = OUT_DIR / stub_name
+            if stub_path.exists():
+                stub_path.unlink()
 
 
 if __name__ == "__main__":

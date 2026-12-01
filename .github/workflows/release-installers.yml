@@ -23,8 +23,10 @@ jobs:
         run: |
           cd desktop
           dx bundle --desktop --release --package-types nsis --out-dir ../dist/windows
-          $exe = Get-ChildItem ../dist/windows -Filter *.exe | Select-Object -First 1
-          if ($exe) { Copy-Item $exe.FullName ../dist/windows/UnScanMe-Setup-0.1.0-x64.exe -Force }
+          $exe = Get-ChildItem ../dist/windows -Recurse -Filter *.exe | Select-Object -First 1
+          if (-not $exe) { throw "No NSIS .exe installer generated under dist/windows" }
+          $dest = Join-Path (Resolve-Path ../dist/windows) "UnScanMe-Setup-0.1.0-x64.exe"
+          if ($exe.FullName -ne $dest) { Copy-Item $exe.FullName $dest -Force }
       - uses: actions/upload-artifact@v4
         with:
           name: unscanme-windows-installer
@@ -42,8 +44,10 @@ jobs:
         run: |
           cd desktop
           dx bundle --desktop --release --package-types dmg --out-dir ../dist/macos
-          DMG_FILE="$(find ../dist/macos -maxdepth 1 -name '*.dmg' | head -n1)"
-          if [ -n "$DMG_FILE" ]; then cp "$DMG_FILE" ../dist/macos/UnScanMe-0.1.0-universal.dmg; fi
+          DMG_FILE="$(find ../dist/macos -name '*.dmg' | head -n1)"
+          if [ -z "$DMG_FILE" ]; then echo "No .dmg installer generated under dist/macos" >&2; exit 1; fi
+          DEST="../dist/macos/UnScanMe-0.1.0-universal.dmg"
+          if [ "$DMG_FILE" != "$DEST" ]; then cp "$DMG_FILE" "$DEST"; fi
       - uses: actions/upload-artifact@v4
         with:
           name: unscanme-macos-installer
@@ -65,7 +69,7 @@ jobs:
       - name: Build Universal Linux ELF GUI Installer
         run: |
           cd desktop && dx build --desktop --release
-          cd .. && python3 installers/build_installers.py --linux-only
+          cd .. && python3 installers/build_installers.py --linux-only --skip-build
           mkdir -p dist/linux
           cp web/public/downloads/UnScanMe-Installer-*-linux-* dist/linux/
       - uses: actions/upload-artifact@v4
@@ -83,6 +87,10 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+      - name: Generate SHA256 checksums
+        run: |
+          cd release-assets
+          sha256sum UnScanMe-* > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: release-assets/**/*

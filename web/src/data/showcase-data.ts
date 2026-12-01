@@ -237,17 +237,20 @@ export const WORKFLOW_STEPS: WorkflowStep[] = [
   },
 ];
 
+export const GITHUB_RELEASES_DOWNLOAD_BASE =
+  "https://github.com/J0seph-Mart1n/ImgToPdf-Rust/releases/latest/download";
+
 export const PLATFORM_DOWNLOADS: PlatformDownload[] = [
   {
     id: "windows",
     title: "Windows",
     subtitle: "Windows 10 & 11 (64-bit)",
     buttonLabel: "Download for Windows (.exe)",
-    href: "/downloads/UnScanMe-Setup-0.1.0-x64.exe",
+    href: `${GITHUB_RELEASES_DOWNLOAD_BASE}/UnScanMe-Setup-0.1.0-x64.exe`,
     fileName: "UnScanMe-Setup-0.1.0-x64.exe",
     steps: [
       "Double-click UnScanMe-Setup-0.1.0-x64.exe.",
-      "Click OK to add Start Menu & Desktop shortcuts.",
+      "Follow the native setup wizard to install UnScanMe.",
     ],
   },
   {
@@ -255,11 +258,11 @@ export const PLATFORM_DOWNLOADS: PlatformDownload[] = [
     title: "macOS",
     subtitle: "Apple Silicon & Intel",
     buttonLabel: "Download for macOS (.dmg)",
-    href: "/downloads/UnScanMe-0.1.0-universal.dmg",
+    href: `${GITHUB_RELEASES_DOWNLOAD_BASE}/UnScanMe-0.1.0-universal.dmg`,
     fileName: "UnScanMe-0.1.0-universal.dmg",
     steps: [
       "Open UnScanMe-0.1.0-universal.dmg.",
-      "Open UnScanMe.app to install straight to Applications.",
+      "Drag UnScanMe.app into your Applications folder.",
     ],
   },
   {

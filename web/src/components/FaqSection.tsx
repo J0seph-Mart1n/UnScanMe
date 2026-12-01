@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { FAQS } from "../data/showcase-data";
+import { FAQS, GITHUB_RELEASES_DOWNLOAD_BASE } from "../data/showcase-data";
 import { ArrowRightIcon, ChevronDownIcon, LogoMarkIcon } from "./Icons";
 
 export function FaqSection() {
@@ -112,16 +112,16 @@ export function FaqSection() {
                 <ul>
                   <li>
                     <a
-                      href="/downloads/UnScanMe-Setup-0.1.0-x64.exe"
-                      download="UnScanMe-Setup-0.1.0-x64.exe"
+                      href={`${GITHUB_RELEASES_DOWNLOAD_BASE}/UnScanMe-Setup-0.1.0-x64.exe`}
+                      rel="noopener noreferrer"
                     >
                       Windows (.exe)
                     </a>
                   </li>
                   <li>
                     <a
-                      href="/downloads/UnScanMe-0.1.0-universal.dmg"
-                      download="UnScanMe-0.1.0-universal.dmg"
+                      href={`${GITHUB_RELEASES_DOWNLOAD_BASE}/UnScanMe-0.1.0-universal.dmg`}
+                      rel="noopener noreferrer"
                     >
                       macOS (.dmg)
                     </a>

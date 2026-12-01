@@ -66,7 +66,8 @@ export function InstallSection() {
 
               <a
                 href={plat.href}
-                download={plat.fileName}
+                download={plat.href.startsWith("http") ? undefined : plat.fileName}
+                rel={plat.href.startsWith("http") ? "noopener noreferrer" : undefined}
                 className="split-cta split-cta-lime-full"
               >
                 <span className="split-cta-label">{plat.buttonLabel}</span>
