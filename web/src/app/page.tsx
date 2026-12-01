@@ -10,13 +10,57 @@ import { StatementReveal } from "../components/StatementReveal";
 import { TestimonialsSection } from "../components/TestimonialsSection";
 import { ContainerScroll } from "../components/ui/container-scroll-animation";
 import { WorkbenchDemo } from "../components/WorkbenchDemo";
-import { MARQUEE_ITEMS } from "../data/showcase-data";
+import { FAQS, MARQUEE_ITEMS } from "../data/showcase-data";
 
 export default function ShowcasePage() {
   const repeatedMarquee = [...MARQUEE_ITEMS, ...MARQUEE_ITEMS];
+  const structuredData = {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        name: "UnScanMe",
+        applicationCategory: "ProductivityApplication",
+        operatingSystem: "Windows 10, Windows 11, macOS, Linux",
+        softwareVersion: "0.1.0",
+        url: "https://unscanme.vercel.app/",
+        downloadUrl: "https://github.com/J0seph-Mart1n/ImgToPdf-Rust/releases/latest",
+        screenshot: "https://unscanme.vercel.app/images/screenshot-table-editor.png",
+        description:
+          "Desktop workbench that turns document scans and locked PDFs into editable HTML, interactive tables, and searchable vector PDFs — 100% locally with Ollama or faster with your own Gemini, OpenAI, or Claude API keys.",
+        offers: {
+          "@type": "Offer",
+          price: "0",
+          priceCurrency: "USD",
+        },
+        author: {
+          "@type": "Person",
+          name: "Joseph Martin",
+          url: "https://j0seph-portfolio.vercel.app/",
+        },
+      },
+      {
+        "@type": "FAQPage",
+        mainEntity: FAQS.map((item) => ({
+          "@type": "Question",
+          name: item.q,
+          acceptedAnswer: {
+            "@type": "Answer",
+            text: item.a,
+          },
+        })),
+      },
+    ],
+  };
 
   return (
     <div id="top" className="page-frame">
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify(structuredData).replace(/</g, "\\u003c"),
+        }}
+      />
       <a href="#main-content" className="skip-link">
         Skip to main content
       </a>
