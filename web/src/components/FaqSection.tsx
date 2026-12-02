@@ -78,7 +78,7 @@ export function FaqSection() {
               <a
                 href="https://j0seph-portfolio.vercel.app/"
                 target="_blank"
-                rel="noopener noreferrer"
+                rel="noopener noreferrer nofollow"
                 className="cta-portfolio-link"
               >
                 <span>Joseph&apos;s Portfolio</span>

@@ -26,8 +26,8 @@ export const metadata: Metadata = {
     "auto-deskew scan",
     "Gemini PDF converter",
   ],
-  authors: [{ name: "Joseph Martin", url: "https://j0seph-portfolio.vercel.app/" }],
-  creator: "Joseph Martin",
+  authors: [{ name: "UnScanMe", url: SITE_URL }],
+  creator: "UnScanMe",
   alternates: {
     canonical: "/",
   },

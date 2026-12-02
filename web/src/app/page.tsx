@@ -18,12 +18,20 @@ export default function ShowcasePage() {
     "@context": "https://schema.org",
     "@graph": [
       {
+        "@type": "WebSite",
+        "@id": "https://unscanme.vercel.app/#website",
+        name: "UnScanMe",
+        alternateName: ["UnScanMe Desktop", "UnScanMe App"],
+        url: "https://unscanme.vercel.app/",
+      },
+      {
         "@type": "SoftwareApplication",
         name: "UnScanMe",
         applicationCategory: "ProductivityApplication",
         operatingSystem: "Windows 10, Windows 11, macOS, Linux",
         softwareVersion: "0.1.0",
         url: "https://unscanme.vercel.app/",
+        isPartOf: { "@id": "https://unscanme.vercel.app/#website" },
         downloadUrl: "https://github.com/J0seph-Mart1n/ImgToPdf-Rust/releases/latest",
         screenshot: "https://unscanme.vercel.app/images/screenshot-table-editor.png",
         description:
@@ -33,10 +41,15 @@ export default function ShowcasePage() {
           price: "0",
           priceCurrency: "USD",
         },
+        publisher: {
+          "@type": "Organization",
+          name: "UnScanMe",
+          url: "https://unscanme.vercel.app/",
+          logo: "https://unscanme.vercel.app/icon.svg",
+        },
         author: {
           "@type": "Person",
           name: "Joseph Martin",
-          url: "https://j0seph-portfolio.vercel.app/",
         },
       },
       {
@@ -93,7 +106,7 @@ export default function ShowcasePage() {
                 titleComponent={
                   <div className="hero-inner">
                     <div className="hero-badge">
-                      <span>Now Available · v0.1.0</span>
+                      <span>UnScanMe · v0.1.0</span>
                       <SparklesIcon className="hero-badge-spark" />
                     </div>
 
