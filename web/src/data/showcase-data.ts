@@ -273,7 +273,7 @@ export const PLATFORM_DOWNLOADS: PlatformDownload[] = [
     href: "/downloads/UnScanMe-Installer-0.1.1-linux-x86_64",
     fileName: "UnScanMe-Installer-0.1.1-linux-x86_64",
     steps: [
-      "Allow executing in Properties (or run the command below).",
+      "Right-click → Properties → Executable as Program, then click Run as a Program (or run the command below).",
       "Installer adds your app menu entry and launches UnScanMe.",
     ],
     commandHint:

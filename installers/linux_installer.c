@@ -120,7 +120,12 @@ static int gui_confirm(void) {
             "--ok-label=Install",
             NULL
         };
-        return run_cmd_quiet(args) == 0;
+        int rc = run_cmd_quiet(args);
+        /* Only treat explicit Cancel (1) or timeout (5) as user cancellation;
+         * if zenity itself fails to launch (e.g. 127/-1/255), continue installing. */
+        if (rc == 0) return 1;
+        if (rc == 1 || rc == 5) return 0;
+        return 1;
     }
     if (has_cmd("kdialog")) {
         char *args[] = {
@@ -131,7 +136,10 @@ static int gui_confirm(void) {
             "UnScanMe Installer v0.1.1",
             NULL
         };
-        return run_cmd_quiet(args) == 0;
+        int rc = run_cmd_quiet(args);
+        if (rc == 0) return 1;
+        if (rc == 1) return 0;
+        return 1;
     }
     return 1;
 }
@@ -268,20 +276,26 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    mkdir_p(lib_dir, 0755);
-    mkdir_p(bin_dir, 0755);
-    mkdir_p(apps_dir, 0755);
-    mkdir_p(icons_dir, 0755);
+    if (mkdir_p(lib_dir, 0755) != 0 || mkdir_p(bin_dir, 0755) != 0 ||
+        mkdir_p(apps_dir, 0755) != 0 || mkdir_p(icons_dir, 0755) != 0) {
+        if (gui_session) gui_notify("Failed to create installation directories.", 1);
+        fprintf(stderr, "Error: failed to create installation directories under %s.\n", home);
+        return 1;
+    }
 
-    char src_bin[PATH_MAX], src_assets[PATH_MAX], src_svg[PATH_MAX], dst_assets[PATH_MAX];
+    char src_bin[PATH_MAX], src_assets[PATH_MAX], src_libs[PATH_MAX], src_svg[PATH_MAX];
+    char dst_assets[PATH_MAX], dst_libs[PATH_MAX];
     snprintf(src_bin, sizeof(src_bin), "%s/unscanme", tmp_dir);
     snprintf(src_assets, sizeof(src_assets), "%s/assets", tmp_dir);
+    snprintf(src_libs, sizeof(src_libs), "%s/lib", tmp_dir);
     snprintf(src_svg, sizeof(src_svg), "%s/unscanme.svg", tmp_dir);
     snprintf(dst_assets, sizeof(dst_assets), "%s/assets", lib_dir);
+    snprintf(dst_libs, sizeof(dst_libs), "%s/lib", lib_dir);
 
     char *cp_bin[] = {"install", "-m", "755", src_bin, exe_dest, NULL};
     if (run_cmd(cp_bin) != 0) {
         if (gui_session) gui_notify("Failed to install UnScanMe binary.", 1);
+        fprintf(stderr, "Error: failed to install binary to %s.\n", exe_dest);
         return 1;
     }
     char *rm_assets[] = {"rm", "-rf", dst_assets, NULL};
@@ -291,8 +305,32 @@ int main(int argc, char **argv) {
         run_cmd(cp_assets);
     }
 
+    char *rm_libs[] = {"rm", "-rf", dst_libs, NULL};
+    run_cmd(rm_libs);
+    int has_bundled_libs = (access(src_libs, F_OK) == 0);
+    if (has_bundled_libs) {
+        char *cp_libs[] = {"cp", "-r", src_libs, dst_libs, NULL};
+        run_cmd(cp_libs);
+    }
+
     unlink(bin_link);
-    if (symlink(exe_dest, bin_link) != 0) perror("symlink unscanme");
+    if (has_bundled_libs) {
+        char wrapper_body[PATH_MAX * 2 + 256];
+        snprintf(
+            wrapper_body, sizeof(wrapper_body),
+            "#!/bin/sh\n"
+            "export LD_LIBRARY_PATH=\"%s${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\n"
+            "exec \"%s\" \"$@\"\n",
+            dst_libs, exe_dest
+        );
+        if (write_entire_file(bin_link, wrapper_body, strlen(wrapper_body), 0755) != 0) {
+            if (gui_session) gui_notify("Failed to write UnScanMe launcher script.", 1);
+            perror("write wrapper");
+            return 1;
+        }
+    } else if (symlink(exe_dest, bin_link) != 0) {
+        perror("symlink unscanme");
+    }
 
     char *cp_svg[] = {"install", "-m", "644", src_svg, icon_dest, NULL};
     run_cmd(cp_svg);

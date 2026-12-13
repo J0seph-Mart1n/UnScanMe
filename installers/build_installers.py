@@ -503,12 +503,36 @@ def build_macos_dmg(out_path: pathlib.Path) -> pathlib.Path:
     return iso_check_path
 
 
+def collect_bundled_linux_libs(bin_path: pathlib.Path) -> list[tuple[str, pathlib.Path]]:
+    """Locate distro-versioned shared libraries (libxdo, libssl, libcrypto) needed by the binary."""
+    bundle_prefixes = ("libxdo.so", "libssl.so", "libcrypto.so")
+    out: list[tuple[str, pathlib.Path]] = []
+    seen: set[str] = set()
+    res = subprocess.run(["ldd", str(bin_path)], capture_output=True, text=True, check=False)
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if "=>" not in line:
+            continue
+        soname, rest = line.split("=>", 1)
+        soname = soname.strip()
+        if not soname.startswith(bundle_prefixes) or soname in seen:
+            continue
+        target_str = rest.strip().split(" ", 1)[0].strip()
+        target = pathlib.Path(target_str)
+        if target.is_file():
+            seen.add(soname)
+            out.append((soname, target.resolve()))
+    return out
+
+
 def build_linux_elf_installer(out_path: pathlib.Path, skip_build: bool = False) -> None:
     bin_src = LINUX_RELEASE_APP / "unscanme"
     if not skip_build or not bin_src.is_file():
         env = os.environ.copy()
         env.setdefault("CARGO_NET_OFFLINE", "true")
         subprocess.run(["dx", "build", "--desktop", "--release"], cwd=ROOT / "desktop", env=env, check=True)
+
+    bundled_libs = collect_bundled_linux_libs(bin_src)
 
     with tempfile.TemporaryDirectory() as tmp:
         td = pathlib.Path(tmp)
@@ -525,6 +549,8 @@ def build_linux_elf_installer(out_path: pathlib.Path, skip_build: bool = False) 
                 for item in sorted(assets_dir.rglob("*")):
                     if item.is_file():
                         tf.add(item, arcname=f"assets/{item.relative_to(assets_dir).as_posix()}")
+            for soname, lib_path in bundled_libs:
+                tf.add(lib_path, arcname=f"lib/{soname}")
             tf.add(LINUX_SVG_PATH, arcname="unscanme.svg")
             tf.add(LINUX_DESKTOP_PATH, arcname="unscanme.desktop")
 
@@ -540,9 +566,12 @@ def build_linux_elf_installer(out_path: pathlib.Path, skip_build: bool = False) 
             encoding="utf-8",
         )
 
+        # Build with -no-pie so desktop file managers (e.g. Nautilus on Omarchy/GNOME)
+        # recognize the binary as application/x-executable instead of application/x-pie-executable.
         subprocess.run(
             [
                 "clang",
+                "-no-pie",
                 "-Os",
                 "-Wall",
                 "-Wextra",
