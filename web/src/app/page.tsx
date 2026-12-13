@@ -111,15 +111,16 @@ export default function ShowcasePage() {
                     </div>
 
                     <h1 id="hero-heading">
-                      Unscan Faster
+                      <span className="hero-brand-line">UnScanMe</span>
+                      Unscan Faster,
                       <br />
                       Edit with <span className="hero-serif-accent">Confidence</span>
                     </h1>
 
                     <p className="hero-lead">
-                      The desktop workbench that turns messy scans and locked PDFs into editable
-                      HTML, interactive tables, and crisp vector PDFs — 100% locally with Ollama or
-                      faster with your own API keys.
+                      UnScanMe is the desktop workbench that turns messy scans and locked PDFs into
+                      editable HTML, interactive tables, and crisp vector PDFs — 100% locally with
+                      Ollama or faster with your own API keys.
                     </p>
 
                     <div className="hero-cta-wrap">

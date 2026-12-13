@@ -491,6 +491,16 @@
   margin-bottom: 1.15rem;
 }
 
+.hero-brand-line {
+  display: block;
+  font-size: clamp(0.95rem, 1.4vw, 1.2rem);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--lime-serif);
+  margin-bottom: 0.55rem;
+}
+
 .hero-serif-accent {
   font-family: var(--font-serif);
   font-style: italic;

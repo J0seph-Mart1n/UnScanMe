@@ -29,7 +29,7 @@ export const metadata: Metadata = {
   authors: [{ name: "UnScanMe", url: SITE_URL }],
   creator: "UnScanMe",
   alternates: {
-    canonical: "/",
+    canonical: "https://unscanme.vercel.app/",
   },
   verification: {
     google: "AilYlORSaS2fVvu7n0zsTfGhev9M2y8Xmkf4m4C0mAs",
@@ -47,7 +47,7 @@ export const metadata: Metadata = {
   },
   openGraph: {
     type: "website",
-    url: SITE_URL,
+    url: "https://unscanme.vercel.app/",
     siteName: "UnScanMe",
     title: SITE_TITLE,
     description: SITE_DESCRIPTION,
