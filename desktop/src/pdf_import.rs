@@ -1186,6 +1186,7 @@ fn wrap_imported_html_with_extra_styles(body: &str, extra_styles: &[String]) -> 
     border-top: 1px dashed #cbd5e1;
     margin: 20px 0;
     page-break-after: always;
+    break-after: page;
   }}
   @media print {{
     body {{ padding: 0; }}

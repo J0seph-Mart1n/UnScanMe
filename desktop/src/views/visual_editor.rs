@@ -29,6 +29,7 @@ pub fn VisualEditor(
     mut html: Signal<String>,
     busy: bool,
     mut status: Signal<Status>,
+    mut scroll_target: Signal<Option<String>>,
 ) -> Element {
     let mut eval_handle = use_signal(|| None::<document::Eval>);
     let mut selection = use_signal(|| None::<SelectionInfo>);
@@ -95,6 +96,19 @@ pub fn VisualEditor(
                 last_synced_html.set(current.clone());
                 let _ = ev.send(EditorCommand::LoadHtml { html: current });
             }
+        }
+    });
+
+    // Scroll to a requested page section (e.g. `#df-page-{id}`) inside the multi-page canvas.
+    use_effect(move || {
+        if !ready() {
+            return;
+        }
+        if let Some(target_id) = scroll_target() {
+            if let Some(ev) = *eval_handle.peek() {
+                let _ = ev.send(EditorCommand::ScrollToElement { id: target_id });
+            }
+            scroll_target.set(None);
         }
     });
 

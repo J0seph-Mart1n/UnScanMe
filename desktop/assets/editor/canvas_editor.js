@@ -1286,6 +1286,23 @@
             send({ type: "html_changed", html: snapshot, can_undo: canUndo(), can_redo: canRedo() });
           }
           break;
+        case "scroll_to_element":
+          if (cmd.id) {
+            const tryScroll = (attempts) => {
+              if (doc) {
+                const target = doc.getElementById(cmd.id);
+                if (target && target.scrollIntoView) {
+                  target.scrollIntoView({ behavior: "smooth", block: "start" });
+                  return;
+                }
+              }
+              if (attempts > 0) {
+                setTimeout(() => tryScroll(attempts - 1), 60);
+              }
+            };
+            tryScroll(8);
+          }
+          break;
         case "flush_html":
           if (doc) emitHtml(false);
           break;

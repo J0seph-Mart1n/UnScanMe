@@ -18,6 +18,13 @@ use dioxus::html::HasFileData;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static IMAGE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_image_id() -> u64 {
+    IMAGE_ID_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, PartialEq)]
 pub enum Status {
@@ -32,15 +39,29 @@ pub enum Status {
 
 #[derive(Clone, PartialEq)]
 pub struct LoadedImage {
+    pub id: u64,
     pub path: PathBuf,
-    /// Original unedited file bytes so Crop / Rotate / Deskew can be reset.
+    /// Original unedited file bytes so Crop / Rotate / Deskew / Flip / Enhance can be reset.
     pub original_bytes: Vec<u8>,
     /// Current working image bytes.
     pub bytes: Vec<u8>,
-    /// `data:` URL used for the on-screen preview.
+    /// `data:` URL used for the on-screen preview and page thumbnail.
     pub preview: String,
-    /// Whether any crop / rotate / deskew edit has been applied.
+    /// Whether any edit has been applied to this image.
     pub modified: bool,
+    /// Optional per-page edited/AI-converted HTML for this specific page.
+    /// When `Some`, this HTML replaces the raw image for this page in the multi-page PDF.
+    pub page_html: Option<String>,
+}
+
+impl LoadedImage {
+    pub fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -87,7 +108,8 @@ enum WorkbenchJsCmd {
 #[derive(Clone, Copy)]
 pub struct ConvertState {
     pub mode: Signal<Mode>,
-    pub image: Signal<Option<LoadedImage>>,
+    pub images: Signal<Vec<LoadedImage>>,
+    pub active_image: Signal<usize>,
     pub pdf: Signal<Option<LoadedPdf>>,
     pub extra_prompt: Signal<String>,
     pub doc_prompt: Signal<String>,
@@ -95,6 +117,7 @@ pub struct ConvertState {
     pub status: Signal<Status>,
     pub tab: Signal<Tab>,
     pub page_setup: Signal<PageSetup>,
+    pub image_pdf_auto_sync: Signal<bool>,
     pub chat_history: Signal<Vec<ChatTurn>>,
     pub refine_input: Signal<String>,
     pub refine_open: Signal<bool>,
@@ -104,7 +127,8 @@ impl ConvertState {
     pub fn new() -> Self {
         Self {
             mode: Signal::new(Mode::ImageToPdf),
-            image: Signal::new(None),
+            images: Signal::new(Vec::new()),
+            active_image: Signal::new(0),
             pdf: Signal::new(None),
             extra_prompt: Signal::new(String::new()),
             doc_prompt: Signal::new(String::new()),
@@ -112,10 +136,20 @@ impl ConvertState {
             status: Signal::new(Status::Idle),
             tab: Signal::new(Tab::Preview),
             page_setup: Signal::new(PageSetup::default()),
+            image_pdf_auto_sync: Signal::new(false),
             chat_history: Signal::new(Vec::new()),
             refine_input: Signal::new(String::new()),
             refine_open: Signal::new(false),
         }
+    }
+
+    pub fn current_image(&self) -> Option<LoadedImage> {
+        let list = self.images.read();
+        if list.is_empty() {
+            return None;
+        }
+        let idx = (*self.active_image.read()).min(list.len() - 1);
+        list.get(idx).cloned()
     }
 }
 
@@ -442,12 +476,83 @@ async fn convert_image_bytes(
     {
         Ok(result) => {
             let setup = (state.page_setup)();
+            state.image_pdf_auto_sync.set(false);
             state.html.set(page_setup::apply_page_setup(&result, &setup));
             state.chat_history.set(Vec::new());
             state.tab.set(Tab::Preview);
             state.status.set(Status::Ok(
                 "HTML generated. Review, edit, or refine with AI, then export to PDF.".into(),
             ));
+        }
+        Err(e) => state.status.set(Status::Error(format!("{e:#}"))),
+    }
+}
+
+async fn convert_single_page_ai(
+    mut cfg: Settings,
+    extra_prompt: String,
+    img_id: u64,
+    page_num: usize,
+    raw_bytes: Vec<u8>,
+    mut state: ConvertState,
+) {
+    let extra = extra_prompt.trim();
+    if !extra.is_empty() {
+        cfg.prompt = format!(
+            "{}\n\nAdditional user instructions / customizations (apply these while still outputting only valid HTML):\n{}",
+            cfg.prompt.trim_end(),
+            extra
+        );
+    }
+
+    let prefix = format!("Page {page_num}: ");
+    let model_name = cfg.active_model().to_string();
+    state.status.set(Status::Busy(format!(
+        "{prefix}Preparing image and contacting {model_name}…"
+    )));
+
+    let max_dim = cfg.max_image_dim;
+    let prepared =
+        tokio::task::spawn_blocking(move || ollama::prepare_image(&raw_bytes, max_dim)).await;
+    let prepared_bytes = match prepared {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => return state.status.set(Status::Error(format!("{e:#}"))),
+        Err(e) => return state.status.set(Status::Error(e.to_string())),
+    };
+
+    let mut status_sig = state.status;
+    match ollama::image_to_html_streaming(&cfg, &prepared_bytes, move |p| {
+        status_sig.set(Status::Busy(format_ai_progress(&prefix, &model_name, &p)));
+    })
+    .await
+    {
+        Ok(result) => {
+            sync_doc_edits_into_images(state);
+            let mut found = false;
+            let total = {
+                let mut list = state.images.write();
+                if let Some(slot) = list.iter_mut().find(|item| item.id == img_id) {
+                    slot.page_html = Some(result);
+                    found = true;
+                }
+                list.len()
+            };
+            if found {
+                rebuild_multipage_doc(state);
+                state.chat_history.set(Vec::new());
+                state.status.set(Status::Ok(if total > 1 {
+                    format!(
+                        "Page {page_num} converted to editable HTML. All {total} pages are shown in the document — switch to Visual Edit to edit any page."
+                    )
+                } else {
+                    "HTML generated. Switch to Visual Edit to edit any element, or export to PDF."
+                        .into()
+                }));
+            } else {
+                state.status.set(Status::Error(
+                    "The page was removed before conversion finished.".into(),
+                ));
+            }
         }
         Err(e) => state.status.set(Status::Error(format!("{e:#}"))),
     }
@@ -466,6 +571,7 @@ async fn generate_from_prompt(cfg: Settings, user_prompt: String, mut state: Con
     {
         Ok(result) => {
             let setup = (state.page_setup)();
+            state.image_pdf_auto_sync.set(false);
             state.html.set(page_setup::apply_page_setup(&result, &setup));
             state.chat_history.set(Vec::new());
             state.tab.set(Tab::Preview);
@@ -542,6 +648,7 @@ async fn convert_pdf_with_ai(
     }
 
     let setup = (state.page_setup)();
+    state.image_pdf_auto_sync.set(false);
     state
         .html
         .set(page_setup::apply_page_setup(&combined, &setup));
@@ -590,11 +697,13 @@ fn make_loaded_image(path: PathBuf, bytes: Vec<u8>) -> LoadedImage {
         base64::engine::general_purpose::STANDARD.encode(&bytes)
     );
     LoadedImage {
+        id: next_image_id(),
         path,
         original_bytes: bytes.clone(),
         bytes,
         preview,
         modified: false,
+        page_html: None,
     }
 }
 
@@ -604,67 +713,226 @@ fn update_loaded_image_bytes(img: &LoadedImage, new_png: Vec<u8>, modified: bool
         base64::engine::general_purpose::STANDARD.encode(&new_png)
     );
     LoadedImage {
+        id: img.id,
         path: img.path.clone(),
         original_bytes: img.original_bytes.clone(),
         bytes: new_png,
         preview,
         modified,
+        page_html: img.page_html.clone(),
     }
 }
 
-async fn run_pick_image(
+fn restore_loaded_image_original(img: &LoadedImage) -> LoadedImage {
+    let preview = format!(
+        "data:{};base64,{}",
+        editor::mime_for(&img.path),
+        base64::engine::general_purpose::STANDARD.encode(&img.original_bytes)
+    );
+    LoadedImage {
+        id: img.id,
+        path: img.path.clone(),
+        original_bytes: img.original_bytes.clone(),
+        bytes: img.original_bytes.clone(),
+        preview,
+        modified: false,
+        page_html: None,
+    }
+}
+
+fn update_image_by_id(
+    mut images: Signal<Vec<LoadedImage>>,
+    id: u64,
+    updated: LoadedImage,
+) -> bool {
+    let mut list = images.write();
+    if let Some(slot) = list.iter_mut().find(|item| item.id == id) {
+        *slot = updated;
+        true
+    } else {
+        false
+    }
+}
+
+fn assemble_images_document(imgs: &[LoadedImage], setup: &PageSetup) -> String {
+    let names: Vec<String> = imgs.iter().map(LoadedImage::file_name).collect();
+    let items: Vec<pdf::MultiPageItem<'_>> = imgs
+        .iter()
+        .zip(names.iter())
+        .map(|(img, name)| {
+            if let Some(custom_html) = img.page_html.as_deref().filter(|h| !h.trim().is_empty()) {
+                pdf::MultiPageItem::Html {
+                    id: img.id,
+                    html: custom_html,
+                }
+            } else {
+                pdf::MultiPageItem::Image {
+                    id: img.id,
+                    data_url: img.preview.as_str(),
+                    title: name.as_str(),
+                }
+            }
+        })
+        .collect();
+    pdf::build_multi_page_html(&items, setup)
+}
+
+fn active_index_after_swap(active: usize, from: usize, to: usize) -> usize {
+    if active == from {
+        to
+    } else if active == to {
+        from
+    } else {
+        active
+    }
+}
+
+fn active_index_after_remove(active: usize, removed: usize, new_len: usize) -> usize {
+    if new_len == 0 {
+        0
+    } else if active >= new_len {
+        new_len - 1
+    } else if removed < active {
+        active - 1
+    } else {
+        active
+    }
+}
+
+/// Persist any Visual Edit / HTML Source changes made inside the combined multi-page document
+/// back onto each matching `LoadedImage::page_html` before re-assembling.
+fn sync_doc_edits_into_images(mut state: ConvertState) {
+    let current = state.html.peek().clone();
+    if !current.contains("data-df-page-id=") {
+        return;
+    }
+    let extracted = pdf::extract_edited_pages_from_doc(&current);
+    if extracted.is_empty() {
+        return;
+    }
+    let mut list = state.images.write();
+    for (pid, page_doc) in extracted {
+        if let Some(slot) = list.iter_mut().find(|item| item.id == pid) {
+            slot.page_html = Some(page_doc);
+        }
+    }
+}
+
+/// Rebuild the combined multi-page document containing ALL added images & converted pages.
+fn rebuild_multipage_doc(mut state: ConvertState) {
+    let imgs = state.images.read().clone();
+    if imgs.is_empty() {
+        state.html.set(String::new());
+        state.tab.set(Tab::Preview);
+        state.image_pdf_auto_sync.set(false);
+    } else {
+        let setup = *state.page_setup.peek();
+        state.html.set(assemble_images_document(&imgs, &setup));
+        state.image_pdf_auto_sync.set(true);
+    }
+}
+
+fn sync_image_pdf_preview_if_active(state: ConvertState) {
+    if !*state.image_pdf_auto_sync.peek() && !state.html.peek().contains("data-df-page-id=") {
+        return;
+    }
+    sync_doc_edits_into_images(state);
+    rebuild_multipage_doc(state);
+}
+
+fn append_loaded_images(
     mut state: ConvertState,
     mut crop_mode: Signal<bool>,
+    mut crop_rect: Signal<(f32, f32, f32, f32)>,
     mut straighten_deg: Signal<f32>,
+    new_items: Vec<LoadedImage>,
+) -> (usize, usize) {
+    let added = new_items.len();
+    if added == 0 {
+        return (0, state.images.read().len());
+    }
+    sync_doc_edits_into_images(state);
+    let first_new_idx = state.images.read().len();
+    state.images.write().extend(new_items);
+    let total = state.images.read().len();
+    state.active_image.set(first_new_idx);
+    state.mode.set(Mode::ImageToPdf);
+    crop_mode.set(false);
+    crop_rect.set((0.08, 0.08, 0.84, 0.84));
+    straighten_deg.set(0.0);
+    state.chat_history.set(Vec::new());
+    state.refine_open.set(false);
+    state.tab.set(Tab::Preview);
+    rebuild_multipage_doc(state);
+    (added, total)
+}
+
+async fn run_pick_images(
+    mut state: ConvertState,
+    crop_mode: Signal<bool>,
+    crop_rect: Signal<(f32, f32, f32, f32)>,
+    straighten_deg: Signal<f32>,
 ) {
-    let Some(file) = rfd::AsyncFileDialog::new()
-        .set_title("Choose a document image")
+    let Some(files) = rfd::AsyncFileDialog::new()
+        .set_title("Choose one or more document images")
         .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"])
-        .pick_file()
+        .pick_files()
         .await
     else {
         return;
     };
-    let path = file.path().to_path_buf();
-    let bytes = file.read().await;
-    let loaded = make_loaded_image(path, bytes);
-    state.mode.set(Mode::ImageToPdf);
-    crop_mode.set(false);
-    straighten_deg.set(0.0);
-    state.image.set(Some(loaded));
-    state.html.set(String::new());
-    state.chat_history.set(Vec::new());
-    state.refine_open.set(false);
-    state.tab.set(Tab::Preview);
+    let mut loaded_items = Vec::with_capacity(files.len());
+    for file in files {
+        let path = file.path().to_path_buf();
+        let bytes = file.read().await;
+        if !bytes.is_empty() {
+            loaded_items.push(make_loaded_image(path, bytes));
+        }
+    }
+    if loaded_items.is_empty() {
+        return;
+    }
+    let (added, total) =
+        append_loaded_images(state, crop_mode, crop_rect, straighten_deg, loaded_items);
     if !matches!(*state.status.peek(), Status::MissingModel(_)) {
-        state.status.set(Status::Idle);
+        if total == 1 {
+            state.status.set(Status::Idle);
+        } else {
+            state.status.set(Status::Ok(format!(
+                "Added {added} image{} ({total} pages total). Select any thumbnail to edit it, or build/export your multi-page PDF.",
+                if added == 1 { "" } else { "s" }
+            )));
+        }
     }
 }
 
 async fn run_paste_clipboard(
     mut state: ConvertState,
-    mut crop_mode: Signal<bool>,
-    mut straighten_deg: Signal<f32>,
+    crop_mode: Signal<bool>,
+    crop_rect: Signal<(f32, f32, f32, f32)>,
+    straighten_deg: Signal<f32>,
 ) {
     state.status.set(Status::Busy("Reading image from clipboard…".into()));
     match clipboard::read_os_clipboard_image().await {
         Ok(raw) => match clipboard::normalize_clipboard_image(&raw) {
             Ok((png, preview)) => {
-                state.mode.set(Mode::ImageToPdf);
-                crop_mode.set(false);
-                straighten_deg.set(0.0);
-                state.image.set(Some(LoadedImage {
-                    path: PathBuf::from("clipboard.png"),
+                let next_num = state.images.read().len() + 1;
+                let item = LoadedImage {
+                    id: next_image_id(),
+                    path: PathBuf::from(format!("clipboard_{next_num}.png")),
                     original_bytes: png.clone(),
                     bytes: png,
                     preview,
                     modified: false,
+                    page_html: None,
+                };
+                let (_, total) =
+                    append_loaded_images(state, crop_mode, crop_rect, straighten_deg, vec![item]);
+                state.status.set(Status::Ok(if total == 1 {
+                    "Loaded image from clipboard.".into()
+                } else {
+                    format!("Added clipboard image as Page {total}.")
                 }));
-                state.html.set(String::new());
-                state.chat_history.set(Vec::new());
-                state.refine_open.set(false);
-                state.tab.set(Tab::Preview);
-                state.status.set(Status::Ok("Loaded image from clipboard.".into()));
             }
             Err(e) => state.status.set(Status::Error(format!("{e:#}"))),
         },
@@ -677,7 +945,8 @@ pub fn Convert() -> Element {
     let settings = use_context::<Signal<Settings>>();
     let state = use_context::<ConvertState>();
     let mut mode = state.mode;
-    let mut image = state.image;
+    let mut images = state.images;
+    let mut active_image = state.active_image;
     let mut pdf_doc = state.pdf;
     let mut extra_prompt = state.extra_prompt;
     let mut doc_prompt = state.doc_prompt;
@@ -685,22 +954,34 @@ pub fn Convert() -> Element {
     let mut status = state.status;
     let mut tab = state.tab;
     let page_setup = state.page_setup;
+    let mut image_pdf_auto_sync = state.image_pdf_auto_sync;
     let mut chat_history = state.chat_history;
     let mut refine_input = state.refine_input;
     let mut refine_open = state.refine_open;
 
     let mut mode_menu_open = use_signal(|| false);
     let mut page_menu_open = use_signal(|| false);
+    let mut adjust_menu_open = use_signal(|| false);
+    let mut brightness_val = use_signal(|| 0i32);
+    let mut contrast_val = use_signal(|| 0i32);
     let mut drag_active = use_signal(|| false);
     let mut crop_mode = use_signal(|| false);
     let mut crop_rect = use_signal(|| (0.08f32, 0.08f32, 0.84f32, 0.84f32));
     let mut straighten_deg = use_signal(|| 0.0f32);
+    let editor_scroll_target = use_signal(|| None::<String>);
     let mut workbench_eval = use_signal(|| None::<document::Eval>);
     let mut active_task = use_signal(|| None::<(u64, Task)>);
     let mut task_seq = use_signal(|| 0u64);
 
     let busy = matches!(status(), Status::Busy(_) | Status::Downloading(_));
-    let has_image = image.read().is_some();
+    let image_count = images.read().len();
+    let has_images = image_count > 0;
+    let active_idx = if has_images {
+        active_image().min(image_count - 1)
+    } else {
+        0
+    };
+    let current_img = state.current_image();
     let has_pdf = pdf_doc.read().is_some();
     let is_scanned_pdf = pdf_doc.read().as_ref().is_some_and(|p| !p.has_selectable_text());
     let has_doc_prompt = !doc_prompt.read().trim().is_empty();
@@ -745,22 +1026,28 @@ pub fn Convert() -> Element {
                     WorkbenchJsEvent::PastedDataUrl { data_url } => {
                         match clipboard::decode_base64_image(&data_url) {
                             Ok((png, preview)) => {
-                                mode.set(Mode::ImageToPdf);
-                                crop_mode.set(false);
-                                crop_rect.set((0.08, 0.08, 0.84, 0.84));
-                                straighten_deg.set(0.0);
-                                image.set(Some(LoadedImage {
-                                    path: PathBuf::from("clipboard.png"),
+                                let next_num = images.read().len() + 1;
+                                let item = LoadedImage {
+                                    id: next_image_id(),
+                                    path: PathBuf::from(format!("clipboard_{next_num}.png")),
                                     original_bytes: png.clone(),
                                     bytes: png,
                                     preview,
                                     modified: false,
+                                    page_html: None,
+                                };
+                                let (_, total) = append_loaded_images(
+                                    state,
+                                    crop_mode,
+                                    crop_rect,
+                                    straighten_deg,
+                                    vec![item],
+                                );
+                                status.set(Status::Ok(if total == 1 {
+                                    "Pasted image from clipboard.".into()
+                                } else {
+                                    format!("Pasted clipboard image as Page {total}.")
                                 }));
-                                html.set(String::new());
-                                chat_history.set(Vec::new());
-                                refine_open.set(false);
-                                tab.set(Tab::Preview);
-                                status.set(Status::Ok("Pasted image from clipboard.".into()));
                             }
                             Err(e) => status.set(Status::Error(format!("{e:#}"))),
                         }
@@ -769,22 +1056,28 @@ pub fn Convert() -> Element {
                         if let Ok(raw) = clipboard::read_os_clipboard_image().await {
                             match clipboard::normalize_clipboard_image(&raw) {
                                 Ok((png, preview)) => {
-                                    mode.set(Mode::ImageToPdf);
-                                    crop_mode.set(false);
-                                    crop_rect.set((0.08, 0.08, 0.84, 0.84));
-                                    straighten_deg.set(0.0);
-                                    image.set(Some(LoadedImage {
-                                        path: PathBuf::from("clipboard.png"),
+                                    let next_num = images.read().len() + 1;
+                                    let item = LoadedImage {
+                                        id: next_image_id(),
+                                        path: PathBuf::from(format!("clipboard_{next_num}.png")),
                                         original_bytes: png.clone(),
                                         bytes: png,
                                         preview,
                                         modified: false,
+                                        page_html: None,
+                                    };
+                                    let (_, total) = append_loaded_images(
+                                        state,
+                                        crop_mode,
+                                        crop_rect,
+                                        straighten_deg,
+                                        vec![item],
+                                    );
+                                    status.set(Status::Ok(if total == 1 {
+                                        "Pasted image from clipboard.".into()
+                                    } else {
+                                        format!("Pasted clipboard image as Page {total}.")
                                     }));
-                                    html.set(String::new());
-                                    chat_history.set(Vec::new());
-                                    refine_open.set(false);
-                                    tab.set(Tab::Preview);
-                                    status.set(Status::Ok("Pasted image from clipboard.".into()));
                                 }
                                 Err(e) => status.set(Status::Error(format!("{e:#}"))),
                             }
@@ -835,30 +1128,6 @@ pub fn Convert() -> Element {
     });
 
     // --- Shared Loaders ----------------------------------------------------
-
-    let load_image_from_bytes = move |path: PathBuf, bytes: Vec<u8>| {
-        let mut mode = mode;
-        let mut crop_mode = crop_mode;
-        let mut straighten_deg = straighten_deg;
-        let mut image = image;
-        let mut html = html;
-        let mut chat_history = chat_history;
-        let mut refine_open = refine_open;
-        let mut tab = tab;
-        let mut status = status;
-        let loaded = make_loaded_image(path, bytes);
-        mode.set(Mode::ImageToPdf);
-        crop_mode.set(false);
-        straighten_deg.set(0.0);
-        image.set(Some(loaded));
-        html.set(String::new());
-        chat_history.set(Vec::new());
-        refine_open.set(false);
-        tab.set(Tab::Preview);
-        if !matches!(status(), Status::MissingModel(_)) {
-            status.set(Status::Idle);
-        }
-    };
 
     let load_pdf_from_path = move |path: PathBuf, display_name: Option<PathBuf>, remove_after: bool| {
         let active_task = active_task;
@@ -916,7 +1185,7 @@ pub fn Convert() -> Element {
 
     // --- Actions -----------------------------------------------------------
 
-    let pick_image = move |_| run_pick_image(state, crop_mode, straighten_deg);
+    let pick_images = move |_| run_pick_images(state, crop_mode, crop_rect, straighten_deg);
 
     let pick_pdf = move |_| async move {
         let Some(file) = rfd::AsyncFileDialog::new()
@@ -931,7 +1200,8 @@ pub fn Convert() -> Element {
         load_pdf_from_path(path, None, false);
     };
 
-    let paste_from_clipboard = move |_| run_paste_clipboard(state, crop_mode, straighten_deg);
+    let paste_from_clipboard =
+        move |_| run_paste_clipboard(state, crop_mode, crop_rect, straighten_deg);
 
     let handle_drop = move |evt: DragEvent| async move {
         evt.prevent_default();
@@ -940,24 +1210,27 @@ pub fn Convert() -> Element {
             return;
         }
         let files = evt.files();
-        let Some(file) = files.into_iter().next() else {
+        if files.is_empty() {
             return;
-        };
-        let path = file.path();
-        let name = file.name().to_ascii_lowercase();
-        let bytes = match file.read_bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(e) => {
-                status.set(Status::Error(format!("Failed to read dropped file: {e}")));
-                return;
-            }
-        };
+        }
 
-        if name.ends_with(".pdf") || bytes.starts_with(b"%PDF-") {
-            if path.is_file() {
-                load_pdf_from_path(path, None, false);
-            } else {
-                // Write dropped PDF bytes to a temp path for Poppler tools
+        // Single PDF drop -> open in PDF to Editable HTML mode.
+        if files.len() == 1 {
+            let file = &files[0];
+            let name = file.name().to_ascii_lowercase();
+            let path = file.path();
+            if name.ends_with(".pdf") {
+                if path.is_file() {
+                    load_pdf_from_path(path, None, false);
+                    return;
+                }
+                let bytes = match file.read_bytes().await {
+                    Ok(b) => b.to_vec(),
+                    Err(e) => {
+                        status.set(Status::Error(format!("Failed to read dropped file: {e}")));
+                        return;
+                    }
+                };
                 let tmp = std::env::temp_dir().join(format!(
                     "df_drop_{}.pdf",
                     std::time::SystemTime::now()
@@ -975,40 +1248,229 @@ pub fn Convert() -> Element {
                     Some(path)
                 };
                 load_pdf_from_path(tmp, disp, true);
+                return;
             }
-            return;
         }
 
-        match image::load_from_memory(&bytes) {
-            Ok(_) => {
+        let mut added_images = Vec::new();
+        let mut skipped = 0usize;
+
+        for file in files {
+            let path = file.path();
+            let name = file.name();
+            let bytes = match file.read_bytes().await {
+                Ok(b) => b.to_vec(),
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+
+            if bytes.starts_with(b"%PDF-") && added_images.is_empty() {
+                if path.is_file() {
+                    load_pdf_from_path(path, None, false);
+                } else {
+                    let tmp = std::env::temp_dir().join(format!(
+                        "df_drop_{}.pdf",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0)
+                    ));
+                    if let Err(e) = tokio::fs::write(&tmp, &bytes).await {
+                        status.set(Status::Error(format!("Failed to stage dropped PDF: {e}")));
+                        return;
+                    }
+                    let disp = if path.as_os_str().is_empty() {
+                        Some(PathBuf::from(name))
+                    } else {
+                        Some(path)
+                    };
+                    load_pdf_from_path(tmp, disp, true);
+                }
+                return;
+            }
+
+            if image::load_from_memory(&bytes).is_ok() {
                 let display_path = if path.as_os_str().is_empty() {
-                    PathBuf::from(file.name())
+                    PathBuf::from(name)
                 } else {
                     path
                 };
-                load_image_from_bytes(display_path, bytes);
-                status.set(Status::Ok("Loaded dropped image.".into()));
+                added_images.push(make_loaded_image(display_path, bytes));
+            } else {
+                skipped += 1;
             }
-            Err(_) => {
-                status.set(Status::Error(
-                    "Unsupported dropped file. Drop a PNG, JPG, WEBP, BMP, GIF, TIFF, or PDF.".into(),
-                ));
+        }
+
+        if added_images.is_empty() {
+            status.set(Status::Error(
+                "Unsupported dropped file. Drop PNG, JPG, WEBP, BMP, GIF, TIFF images, or a PDF."
+                    .into(),
+            ));
+            return;
+        }
+
+        let (added, total) =
+            append_loaded_images(state, crop_mode, crop_rect, straighten_deg, added_images);
+        let skip_note = if skipped > 0 {
+            format!(" ({skipped} unsupported file{} skipped)", if skipped == 1 { "" } else { "s" })
+        } else {
+            String::new()
+        };
+        status.set(Status::Ok(if total == 1 {
+            format!("Loaded dropped image.{skip_note}")
+        } else {
+            format!(
+                "Added {added} dropped image{} ({total} pages total).{skip_note}",
+                if added == 1 { "" } else { "s" }
+            )
+        }));
+    };
+
+    // --- Page Selection, Reordering & Removal ------------------------------
+
+    let select_image = move |idx: usize| {
+        let mut active_image = active_image;
+        let mut crop_mode = crop_mode;
+        let mut crop_rect = crop_rect;
+        let mut straighten_deg = straighten_deg;
+        let mut adjust_menu_open = adjust_menu_open;
+        let len = images.read().len();
+        if len == 0 {
+            return;
+        }
+        active_image.set(idx.min(len - 1));
+        crop_mode.set(false);
+        crop_rect.set((0.08, 0.08, 0.84, 0.84));
+        straighten_deg.set(0.0);
+        adjust_menu_open.set(false);
+    };
+
+    let open_page_visual_editor = move |idx: usize| {
+        let mut active_image = active_image;
+        let mut crop_mode = crop_mode;
+        let mut crop_rect = crop_rect;
+        let mut straighten_deg = straighten_deg;
+        let mut adjust_menu_open = adjust_menu_open;
+        let mut editor_scroll_target = editor_scroll_target;
+        let mut tab = tab;
+        let mut status = status;
+
+        let target = {
+            let list = images.read();
+            list.get(idx).cloned()
+        };
+        let Some(item) = target else { return };
+
+        active_image.set(idx);
+        crop_mode.set(false);
+        crop_rect.set((0.08, 0.08, 0.84, 0.84));
+        straighten_deg.set(0.0);
+        adjust_menu_open.set(false);
+
+        if html.peek().trim().is_empty() {
+            rebuild_multipage_doc(state);
+        }
+        tab.set(Tab::Edit);
+        editor_scroll_target.set(Some(format!("df-page-{}", item.id)));
+        status.set(Status::Ok(format!(
+            "Focused Page {} ({}) in multi-page Visual Edit. All pages remain visible like a document editor.",
+            idx + 1,
+            item.file_name()
+        )));
+    };
+
+    let open_crop_for = move |idx: usize| {
+        let mut active_image = active_image;
+        let mut crop_mode = crop_mode;
+        let mut crop_rect = crop_rect;
+        let mut straighten_deg = straighten_deg;
+        let mut adjust_menu_open = adjust_menu_open;
+        let len = images.read().len();
+        if idx >= len {
+            return;
+        }
+        active_image.set(idx);
+        crop_rect.set((0.08, 0.08, 0.84, 0.84));
+        straighten_deg.set(0.0);
+        adjust_menu_open.set(false);
+        crop_mode.set(true);
+    };
+
+    let revert_page_to_image = move |idx: usize| {
+        let mut images = images;
+        let mut status = status;
+        sync_doc_edits_into_images(state);
+        {
+            let mut list = images.write();
+            let Some(slot) = list.get_mut(idx) else { return };
+            slot.page_html = None;
+        }
+        rebuild_multipage_doc(state);
+        status.set(Status::Ok(format!(
+            "Page {} reverted to its edited source image.",
+            idx + 1
+        )));
+    };
+
+    let move_image = move |from: usize, to: usize| {
+        let mut images = images;
+        let mut active_image = active_image;
+        let len = images.read().len();
+        if from >= len || to >= len || from == to {
+            return;
+        }
+        sync_doc_edits_into_images(state);
+        images.write().swap(from, to);
+        let cur = active_image();
+        active_image.set(active_index_after_swap(cur, from, to));
+        sync_image_pdf_preview_if_active(state);
+    };
+
+    let remove_image = move |idx: usize| {
+        let mut images = images;
+        let mut active_image = active_image;
+        let mut crop_mode = crop_mode;
+        let mut crop_rect = crop_rect;
+        let mut straighten_deg = straighten_deg;
+        let mut adjust_menu_open = adjust_menu_open;
+        let mut status = status;
+        sync_doc_edits_into_images(state);
+        let new_len = {
+            let mut list = images.write();
+            if idx >= list.len() {
+                return;
             }
+            list.remove(idx);
+            list.len()
+        };
+        let cur = active_image();
+        active_image.set(active_index_after_remove(cur, idx, new_len));
+        crop_mode.set(false);
+        crop_rect.set((0.08, 0.08, 0.84, 0.84));
+        straighten_deg.set(0.0);
+        adjust_menu_open.set(false);
+        rebuild_multipage_doc(state);
+        if new_len == 0 && !matches!(status(), Status::MissingModel(_)) {
+            status.set(Status::Idle);
         }
     };
 
-    // --- Image Crop / Rotate / Deskew Actions ------------------------------
+    // --- Per-Image Crop / Rotate / Flip / Enhance / Deskew Actions ---------
 
     let rotate_cw = move |_| async move {
-        let Some(img) = image() else { return };
+        let Some(img) = state.current_image() else { return };
+        let img_id = img.id;
         status.set(Status::Busy("Rotating image 90° clockwise…".into()));
         let bytes = img.bytes.clone();
         match tokio::task::spawn_blocking(move || image_ops::rotate_90_cw(&bytes)).await {
             Ok(Ok(out)) => {
-                image.set(Some(update_loaded_image_bytes(&img, out, true)));
+                update_image_by_id(images, img_id, update_loaded_image_bytes(&img, out, true));
+                sync_image_pdf_preview_if_active(state);
                 crop_mode.set(false);
                 crop_rect.set((0.08, 0.08, 0.84, 0.84));
-                status.set(Status::Ok("Rotated image 90° clockwise.".into()));
+                status.set(Status::Ok("Rotated selected image 90° clockwise.".into()));
             }
             Ok(Err(e)) => status.set(Status::Error(format!("{e:#}"))),
             Err(e) => status.set(Status::Error(e.to_string())),
@@ -1016,15 +1478,129 @@ pub fn Convert() -> Element {
     };
 
     let rotate_ccw = move |_| async move {
-        let Some(img) = image() else { return };
+        let Some(img) = state.current_image() else { return };
+        let img_id = img.id;
         status.set(Status::Busy("Rotating image 90° counter-clockwise…".into()));
         let bytes = img.bytes.clone();
         match tokio::task::spawn_blocking(move || image_ops::rotate_90_ccw(&bytes)).await {
             Ok(Ok(out)) => {
-                image.set(Some(update_loaded_image_bytes(&img, out, true)));
+                update_image_by_id(images, img_id, update_loaded_image_bytes(&img, out, true));
+                sync_image_pdf_preview_if_active(state);
                 crop_mode.set(false);
                 crop_rect.set((0.08, 0.08, 0.84, 0.84));
-                status.set(Status::Ok("Rotated image 90° counter-clockwise.".into()));
+                status.set(Status::Ok("Rotated selected image 90° counter-clockwise.".into()));
+            }
+            Ok(Err(e)) => status.set(Status::Error(format!("{e:#}"))),
+            Err(e) => status.set(Status::Error(e.to_string())),
+        }
+    };
+
+    let flip_horizontal = move |_| async move {
+        let Some(img) = state.current_image() else { return };
+        let img_id = img.id;
+        status.set(Status::Busy("Flipping image horizontally…".into()));
+        let bytes = img.bytes.clone();
+        match tokio::task::spawn_blocking(move || image_ops::flip_horizontal(&bytes)).await {
+            Ok(Ok(out)) => {
+                update_image_by_id(images, img_id, update_loaded_image_bytes(&img, out, true));
+                sync_image_pdf_preview_if_active(state);
+                crop_mode.set(false);
+                crop_rect.set((0.08, 0.08, 0.84, 0.84));
+                status.set(Status::Ok("Flipped selected image horizontally.".into()));
+            }
+            Ok(Err(e)) => status.set(Status::Error(format!("{e:#}"))),
+            Err(e) => status.set(Status::Error(e.to_string())),
+        }
+    };
+
+    let flip_vertical = move |_| async move {
+        let Some(img) = state.current_image() else { return };
+        let img_id = img.id;
+        status.set(Status::Busy("Flipping image vertically…".into()));
+        let bytes = img.bytes.clone();
+        match tokio::task::spawn_blocking(move || image_ops::flip_vertical(&bytes)).await {
+            Ok(Ok(out)) => {
+                update_image_by_id(images, img_id, update_loaded_image_bytes(&img, out, true));
+                sync_image_pdf_preview_if_active(state);
+                crop_mode.set(false);
+                crop_rect.set((0.08, 0.08, 0.84, 0.84));
+                status.set(Status::Ok("Flipped selected image vertically.".into()));
+            }
+            Ok(Err(e)) => status.set(Status::Error(format!("{e:#}"))),
+            Err(e) => status.set(Status::Error(e.to_string())),
+        }
+    };
+
+    let apply_brightness_contrast = move |_| async move {
+        let Some(img) = state.current_image() else { return };
+        let img_id = img.id;
+        let b = brightness_val();
+        let c = contrast_val() as f32;
+        if b == 0 && c.abs() < 0.5 {
+            adjust_menu_open.set(false);
+            return;
+        }
+        status.set(Status::Busy("Adjusting brightness & contrast…".into()));
+        let bytes = img.bytes.clone();
+        match tokio::task::spawn_blocking(move || image_ops::adjust_brightness_contrast(&bytes, b, c))
+            .await
+        {
+            Ok(Ok(out)) => {
+                update_image_by_id(images, img_id, update_loaded_image_bytes(&img, out, true));
+                sync_image_pdf_preview_if_active(state);
+                brightness_val.set(0);
+                contrast_val.set(0);
+                adjust_menu_open.set(false);
+                status.set(Status::Ok(format!(
+                    "Applied brightness ({b:+}) & contrast ({c:+.0}) to selected image."
+                )));
+            }
+            Ok(Err(e)) => status.set(Status::Error(format!("{e:#}"))),
+            Err(e) => status.set(Status::Error(e.to_string())),
+        }
+    };
+
+    let replace_active_image = move |_| async move {
+        let Some(current) = state.current_image() else { return };
+        let Some(file) = rfd::AsyncFileDialog::new()
+            .set_title("Replace selected page image")
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"])
+            .pick_file()
+            .await
+        else {
+            return;
+        };
+        let path = file.path().to_path_buf();
+        let bytes = file.read().await;
+        if bytes.is_empty() {
+            status.set(Status::Error("Selected replacement image was empty.".into()));
+            return;
+        }
+        let mut replacement = make_loaded_image(path, bytes);
+        replacement.id = current.id;
+        let name = replacement.file_name();
+        sync_doc_edits_into_images(state);
+        update_image_by_id(images, current.id, replacement);
+        rebuild_multipage_doc(state);
+        crop_mode.set(false);
+        crop_rect.set((0.08, 0.08, 0.84, 0.84));
+        straighten_deg.set(0.0);
+        adjust_menu_open.set(false);
+        status.set(Status::Ok(format!("Replaced selected page with {name}.")));
+    };
+
+    let enhance_scan = move |_| async move {
+        let Some(img) = state.current_image() else { return };
+        let img_id = img.id;
+        status.set(Status::Busy("Enhancing scan contrast…".into()));
+        let bytes = img.bytes.clone();
+        match tokio::task::spawn_blocking(move || image_ops::enhance_scan(&bytes)).await {
+            Ok(Ok(out)) => {
+                update_image_by_id(images, img_id, update_loaded_image_bytes(&img, out, true));
+                sync_image_pdf_preview_if_active(state);
+                crop_mode.set(false);
+                crop_rect.set((0.08, 0.08, 0.84, 0.84));
+                status.set(Status::Ok("Applied high-contrast B&W scan enhancement.".into()));
             }
             Ok(Err(e)) => status.set(Status::Error(format!("{e:#}"))),
             Err(e) => status.set(Status::Error(e.to_string())),
@@ -1032,7 +1608,8 @@ pub fn Convert() -> Element {
     };
 
     let auto_deskew = move |_| async move {
-        let Some(img) = image() else { return };
+        let Some(img) = state.current_image() else { return };
+        let img_id = img.id;
         status.set(Status::Busy("Detecting skew angle and straightening image…".into()));
         let bytes = img.bytes.clone();
         match tokio::task::spawn_blocking(move || image_ops::deskew(&bytes)).await {
@@ -1040,7 +1617,8 @@ pub fn Convert() -> Element {
                 if angle.abs() < 0.25 {
                     status.set(Status::Ok("Image is already straight (no skew detected).".into()));
                 } else {
-                    image.set(Some(update_loaded_image_bytes(&img, out, true)));
+                    update_image_by_id(images, img_id, update_loaded_image_bytes(&img, out, true));
+                    sync_image_pdf_preview_if_active(state);
                     crop_mode.set(false);
                     crop_rect.set((0.08, 0.08, 0.84, 0.84));
                     status.set(Status::Ok(format!("Auto-deskewed image by {angle:+.1}°.")));
@@ -1052,7 +1630,8 @@ pub fn Convert() -> Element {
     };
 
     let apply_straighten = move |_| async move {
-        let Some(img) = image() else { return };
+        let Some(img) = state.current_image() else { return };
+        let img_id = img.id;
         let deg = straighten_deg();
         if deg.abs() < 0.1 {
             return;
@@ -1061,11 +1640,12 @@ pub fn Convert() -> Element {
         let bytes = img.bytes.clone();
         match tokio::task::spawn_blocking(move || image_ops::rotate_angle(&bytes, deg)).await {
             Ok(Ok(out)) => {
-                image.set(Some(update_loaded_image_bytes(&img, out, true)));
+                update_image_by_id(images, img_id, update_loaded_image_bytes(&img, out, true));
+                sync_image_pdf_preview_if_active(state);
                 straighten_deg.set(0.0);
                 crop_mode.set(false);
                 crop_rect.set((0.08, 0.08, 0.84, 0.84));
-                status.set(Status::Ok(format!("Rotated image by {deg:+.1}°.")));
+                status.set(Status::Ok(format!("Rotated selected image by {deg:+.1}°.")));
             }
             Ok(Err(e)) => status.set(Status::Error(format!("{e:#}"))),
             Err(e) => status.set(Status::Error(e.to_string())),
@@ -1073,16 +1653,18 @@ pub fn Convert() -> Element {
     };
 
     let apply_crop = move |_| async move {
-        let Some(img) = image() else { return };
-        status.set(Status::Busy("Applying crop to source image…".into()));
+        let Some(img) = state.current_image() else { return };
+        let img_id = img.id;
+        status.set(Status::Busy("Applying crop to selected image…".into()));
         let (x, y, w, h) = crop_rect();
         let bytes = img.bytes.clone();
         match tokio::task::spawn_blocking(move || image_ops::crop_normalized(&bytes, x, y, w, h)).await {
             Ok(Ok(out)) => {
-                image.set(Some(update_loaded_image_bytes(&img, out, true)));
+                update_image_by_id(images, img_id, update_loaded_image_bytes(&img, out, true));
+                sync_image_pdf_preview_if_active(state);
                 crop_mode.set(false);
                 crop_rect.set((0.08, 0.08, 0.84, 0.84));
-                status.set(Status::Ok("Applied crop to source image.".into()));
+                status.set(Status::Ok("Applied crop to selected image.".into()));
             }
             Ok(Err(e)) => status.set(Status::Error(format!("{e:#}"))),
             Err(e) => status.set(Status::Error(e.to_string())),
@@ -1090,31 +1672,76 @@ pub fn Convert() -> Element {
     };
 
     let reset_image_edits = move |_| {
-        if let Some(img) = image() {
-            let restored = make_loaded_image(img.path, img.original_bytes);
-            image.set(Some(restored));
+        if let Some(img) = state.current_image() {
+            let img_id = img.id;
+            sync_doc_edits_into_images(state);
+            let restored = restore_loaded_image_original(&img);
+            update_image_by_id(images, img_id, restored);
+            rebuild_multipage_doc(state);
             crop_mode.set(false);
             crop_rect.set((0.08, 0.08, 0.84, 0.84));
             straighten_deg.set(0.0);
-            status.set(Status::Ok("Restored original source image.".into()));
+            adjust_menu_open.set(false);
+            brightness_val.set(0);
+            contrast_val.set(0);
+            status.set(Status::Ok("Restored original image for this page.".into()));
         }
     };
 
-    // --- Conversion & AI Actions -------------------------------------------
+    // --- Conversion & Multi-Page PDF Actions -------------------------------
 
-    let run_model = move |_| {
-        let Some(img) = image() else { return };
+    let build_image_pages = move |_| {
+        sync_doc_edits_into_images(state);
+        let imgs = images();
+        if imgs.is_empty() {
+            return;
+        }
+        let n = imgs.len();
+        rebuild_multipage_doc(state);
+        chat_history.set(Vec::new());
+        tab.set(Tab::Preview);
+        status.set(Status::Ok(format!(
+            "Assembled {n}-page PDF layout with all pages. Switch to Visual Edit or Export PDF."
+        )));
+    };
+
+    let convert_page_at = move |idx: usize| {
+        let mut active_image = active_image;
+        let mut crop_mode = crop_mode;
+        let mut crop_rect = crop_rect;
+        let mut straighten_deg = straighten_deg;
+        let mut adjust_menu_open = adjust_menu_open;
+        let mut status = status;
+        let target = {
+            let list = images.read();
+            list.get(idx).cloned()
+        };
+        let Some(img) = target else { return };
+        sync_doc_edits_into_images(state);
+        active_image.set(idx);
+        crop_mode.set(false);
+        crop_rect.set((0.08, 0.08, 0.84, 0.84));
+        straighten_deg.set(0.0);
+        adjust_menu_open.set(false);
+
+        let img_id = img.id;
+        let page_num = idx + 1;
+        let bytes = img.bytes;
         let cfg = settings();
         let extra = extra_prompt();
         let init_msg = if cfg.provider.is_cloud() {
-            format!("Preparing image for {} ({})…", cfg.active_model(), cfg.provider.short_label())
+            format!(
+                "Preparing Page {page_num} for {} ({})…",
+                cfg.active_model(),
+                cfg.provider.short_label()
+            )
         } else {
             format!("Checking if `{}` is installed in Ollama…", cfg.model)
         };
         status.set(Status::Busy(init_msg));
         start_cancellable_task(active_task, task_seq, async move {
             if ensure_model_ready(&cfg, status).await {
-                convert_image_bytes(cfg, extra, img.bytes, state).await;
+                convert_single_page_ai(cfg, extra, img_id, page_num, bytes, state).await;
             }
         });
     };
@@ -1146,6 +1773,7 @@ pub fn Convert() -> Element {
         if ocr_indices.is_empty() && plan.has_any_text() {
             if let Some(extracted) = plan.render_structured_only() {
                 let styled = page_setup::apply_page_setup(&extracted, &page_setup());
+                image_pdf_auto_sync.set(false);
                 html.set(styled);
                 chat_history.set(Vec::new());
                 tab.set(Tab::Preview);
@@ -1213,6 +1841,7 @@ pub fn Convert() -> Element {
                         if extracted_any_text && !rendered_pages.is_empty() {
                             let combined = pdf_import::combine_html_pages(&rendered_pages);
                             let styled = page_setup::apply_page_setup(&combined, &page_setup());
+                            image_pdf_auto_sync.set(false);
                             html.set(styled);
                             chat_history.set(Vec::new());
                             tab.set(Tab::Preview);
@@ -1326,6 +1955,7 @@ pub fn Convert() -> Element {
                 Ok(updated) => {
                     let final_html = page_setup::apply_page_setup(&updated, &page_setup());
                     let lines = final_html.lines().count();
+                    image_pdf_auto_sync.set(false);
                     html.set(final_html);
                     chat_history.write().push(ChatTurn {
                         role: ChatRole::Assistant,
@@ -1361,11 +1991,19 @@ pub fn Convert() -> Element {
             match pull_res {
                 Ok(()) => match mode() {
                     Mode::ImageToPdf => {
-                        if let Some(img) = image() {
-                            convert_image_bytes(cfg, extra, img.bytes, state).await;
+                        if let Some(img) = state.current_image() {
+                            let page_num = {
+                                let list = images.read();
+                                list.iter()
+                                    .position(|x| x.id == img.id)
+                                    .map(|i| i + 1)
+                                    .unwrap_or(1)
+                            };
+                            convert_single_page_ai(cfg, extra, img.id, page_num, img.bytes, state)
+                                .await;
                         } else {
                             status.set(Status::Ok(format!(
-                                "Model `{}` downloaded and ready. Open an image to convert.",
+                                "Model `{}` downloaded and ready. Add images to convert.",
                                 cfg.model
                             )));
                         }
@@ -1414,10 +2052,24 @@ pub fn Convert() -> Element {
     let default_name = move |ext: &str| {
         match mode() {
             Mode::ImageToPdf => {
-                if let Some(stem) =
-                    image().and_then(|i| i.path.file_stem().map(|s| s.to_string_lossy().into_owned()))
-                {
-                    return format!("{stem}.{ext}");
+                let imgs = images.read();
+                if imgs.len() == 1 {
+                    if let Some(stem) = imgs[0]
+                        .path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                    {
+                        return format!("{stem}.{ext}");
+                    }
+                } else if imgs.len() > 1 {
+                    if let Some(stem) = imgs[0]
+                        .path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                    {
+                        return format!("{stem}_multipage.{ext}");
+                    }
+                    return format!("document_{}_pages.{ext}", imgs.len());
                 }
             }
             Mode::PdfToHtml => {
@@ -1433,6 +2085,20 @@ pub fn Convert() -> Element {
     };
 
     let export_pdf = move |_| async move {
+        let mut source_html = html();
+        if source_html.trim().is_empty() && mode() == Mode::ImageToPdf {
+            let imgs = images();
+            if imgs.is_empty() {
+                return;
+            }
+            source_html = assemble_images_document(&imgs, &page_setup());
+            html.set(source_html.clone());
+            image_pdf_auto_sync.set(true);
+            tab.set(Tab::Preview);
+        }
+        if source_html.trim().is_empty() {
+            return;
+        }
         let Some(file) = rfd::AsyncFileDialog::new()
             .set_title("Save PDF")
             .set_file_name(default_name("pdf"))
@@ -1445,7 +2111,7 @@ pub fn Convert() -> Element {
         let path = file.path().to_path_buf();
         status.set(Status::Busy("Rendering PDF with Chromium…".into()));
         let chromium = settings.read().chromium_path.clone();
-        let final_html = page_setup::apply_page_setup(&html(), &page_setup());
+        let final_html = page_setup::apply_page_setup(&source_html, &page_setup());
         start_cancellable_task(active_task, task_seq, async move {
             match pdf::html_to_pdf(&chromium, &final_html, &path).await {
                 Ok(()) => status.set(Status::Ok(format!("Saved {}", path.display()))),
@@ -1472,10 +2138,13 @@ pub fn Convert() -> Element {
         }
     };
 
-    let clear_image = move |_| {
-        image.set(None);
+    let clear_images = move |_| {
+        images.set(Vec::new());
+        active_image.set(0);
         crop_mode.set(false);
         straighten_deg.set(0.0);
+        adjust_menu_open.set(false);
+        rebuild_multipage_doc(state);
         if !matches!(status(), Status::MissingModel(_)) {
             status.set(Status::Idle);
         }
@@ -1497,6 +2166,7 @@ pub fn Convert() -> Element {
 
     let clear_output = move |_| {
         html.set(String::new());
+        image_pdf_auto_sync.set(false);
         chat_history.set(Vec::new());
         refine_open.set(false);
         tab.set(Tab::Preview);
@@ -1508,14 +2178,17 @@ pub fn Convert() -> Element {
     let clear_all = move |_| {
         match mode() {
             Mode::ImageToPdf => {
-                image.set(None);
+                images.set(Vec::new());
+                active_image.set(0);
                 crop_mode.set(false);
                 straighten_deg.set(0.0);
+                adjust_menu_open.set(false);
             }
             Mode::PromptToPdf => doc_prompt.set(String::new()),
             Mode::PdfToHtml => pdf_doc.set(None),
         }
         html.set(String::new());
+        image_pdf_auto_sync.set(false);
         chat_history.set(Vec::new());
         refine_open.set(false);
         tab.set(Tab::Preview);
@@ -1527,6 +2200,7 @@ pub fn Convert() -> Element {
     let html_line_count = html.read().lines().count();
     let cur_setup = page_setup();
     let (cx, cy, cw, ch) = crop_rect();
+    let image_list = images();
 
     // --- UI ----------------------------------------------------------------
 
@@ -1566,8 +2240,8 @@ pub fn Convert() -> Element {
                                 line { x1: "12", y1: "3", x2: "12", y2: "15" }
                             }
                         }
-                        span { class: "empty-title", "Drop image or PDF here" }
-                        span { class: "empty-desc", "Supports PNG, JPG, WEBP, TIFF, BMP, or PDF documents" }
+                        span { class: "empty-title", "Drop images or PDF here" }
+                        span { class: "empty-desc", "Supports one or multiple PNG, JPG, WEBP, TIFF, BMP images, or a PDF document" }
                     }
                 }
             }
@@ -1645,7 +2319,7 @@ pub fn Convert() -> Element {
                     span { class: "toolbar-divider", aria_hidden: "true" }
 
                     if mode() == Mode::ImageToPdf {
-                        button { disabled: busy, onclick: pick_image,
+                        button { disabled: busy, onclick: pick_images,
                             svg {
                                 class: "icon",
                                 view_box: "0 0 24 24",
@@ -1658,18 +2332,40 @@ pub fn Convert() -> Element {
                                 polyline { points: "17 8 12 3 7 8" }
                                 line { x1: "12", y1: "3", x2: "12", y2: "15" }
                             }
-                            "Open Image"
+                            if has_images { "Add Images" } else { "Open Images" }
                         }
                         button {
                             disabled: busy,
-                            title: "Paste image from clipboard (Ctrl+V)",
+                            title: "Paste image from clipboard as a new page (Ctrl+V)",
                             onclick: paste_from_clipboard,
                             "Paste"
                         }
                         button {
+                            disabled: busy || !has_images,
+                            title: "Assemble all edited images into a multi-page PDF layout ready for preview, annotation, and export",
+                            onclick: build_image_pages,
+                            svg {
+                                class: "icon",
+                                view_box: "0 0 24 24",
+                                fill: "none",
+                                stroke: "currentColor",
+                                stroke_width: "1.9",
+                                stroke_linecap: "round",
+                                stroke_linejoin: "round",
+                                rect { x: "3", y: "4", width: "13", height: "16", rx: "2" }
+                                path { d: "M8 2h10a2 2 0 0 1 2 2v14" }
+                            }
+                            if image_count > 1 {
+                                "Build PDF ({image_count} pages)"
+                            } else {
+                                "Build Image PDF"
+                            }
+                        }
+                        button {
                             class: "primary",
-                            disabled: busy || !has_image,
-                            onclick: run_model,
+                            disabled: busy || !has_images,
+                            title: "Convert only Page {active_idx + 1} with Vision AI into editable HTML",
+                            onclick: move |_| convert_page_at(active_idx),
                             svg {
                                 class: "icon",
                                 view_box: "0 0 24 24",
@@ -1680,11 +2376,15 @@ pub fn Convert() -> Element {
                                 stroke_linejoin: "round",
                                 polygon { points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2" }
                             }
-                            "Convert to HTML"
+                            if image_count > 1 {
+                                "Convert Page {active_idx + 1}"
+                            } else {
+                                "Convert to HTML"
+                            }
                         }
                         button {
                             class: "ghost btn-danger",
-                            disabled: busy || (!has_image && !has_html),
+                            disabled: busy || (!has_images && !has_html),
                             onclick: clear_all,
                             "Clear all"
                         }
@@ -1842,7 +2542,15 @@ pub fn Convert() -> Element {
                     }
 
                     button { disabled: busy || !has_html, onclick: save_html, "Save HTML" }
-                    button { class: "primary", disabled: busy || !has_html, onclick: export_pdf,
+                    button {
+                        class: "primary",
+                        disabled: busy || !(has_html || (mode() == Mode::ImageToPdf && has_images)),
+                        title: if !has_html && mode() == Mode::ImageToPdf && has_images {
+                            "Export all edited images directly to a multi-page PDF"
+                        } else {
+                            "Export document to PDF"
+                        },
+                        onclick: export_pdf,
                         svg {
                             class: "icon",
                             view_box: "0 0 24 24",
@@ -1933,7 +2641,7 @@ pub fn Convert() -> Element {
                             class: "primary",
                             onclick: download_missing_model,
                             match mode() {
-                                Mode::ImageToPdf if has_image => format!("Download `{model}` & Convert"),
+                                Mode::ImageToPdf if has_images => format!("Download `{model}` & Convert"),
                                 Mode::PromptToPdf if has_doc_prompt => format!("Download `{model}` & Generate"),
                                 Mode::PdfToHtml if has_pdf => format!("Download `{model}` & Convert"),
                                 _ => format!("Download `{model}`"),
@@ -1990,39 +2698,86 @@ pub fn Convert() -> Element {
             }
 
             div { class: "panes",
-                // Left pane: source image (with crop/rotate/deskew) OR prompt composer OR PDF preview
+                // Left pane: source images (with per-image editing + multi-page filmstrip) OR prompt composer OR PDF preview
                 if mode() == Mode::ImageToPdf {
-                    section { class: "pane", aria_label: "Source document image",
+                    section { class: "pane", aria_label: "Source document images",
                         header {
-                            span { class: "pane-header-title", "Source image" }
-                            if let Some(img) = image.read().as_ref() {
-                                span { class: "muted path-label", "· {img.path.display()}" }
+                            span { class: "pane-header-title",
+                                if image_count > 1 { "Source images" } else { "Source image" }
+                            }
+                            if let Some(img) = current_img.as_ref() {
+                                span { class: "muted path-label", "· {img.file_name()}" }
                             }
                             span { class: "spacer" }
-                            if has_image {
+                            if image_count > 1 {
+                                button {
+                                    class: "btn-small",
+                                    disabled: busy || active_idx == 0,
+                                    title: "Previous image page",
+                                    onclick: move |_| select_image(active_idx.saturating_sub(1)),
+                                    "‹"
+                                }
+                                span { class: "pane-badge", "{active_idx + 1} / {image_count}" }
+                                button {
+                                    class: "btn-small",
+                                    disabled: busy || active_idx + 1 >= image_count,
+                                    title: "Next image page",
+                                    onclick: move |_| select_image(active_idx + 1),
+                                    "›"
+                                }
+                            }
+                            if has_images {
+                                button {
+                                    class: "btn-small",
+                                    disabled: busy,
+                                    title: "Add more images as additional PDF pages",
+                                    onclick: pick_images,
+                                    "+ Add"
+                                }
                                 button {
                                     class: "btn-small ghost",
                                     disabled: busy,
-                                    onclick: clear_image,
+                                    onclick: clear_images,
                                     "Clear"
                                 }
                             }
                         }
-                        if let Some(img) = image.read().as_ref() {
-                            div { class: "image-tools-bar", role: "toolbar", aria_label: "Image crop, rotate and deskew tools",
+                        if let Some(img) = current_img.as_ref() {
+                            div { class: "image-tools-bar", role: "toolbar", aria_label: "Image editing tools for selected page",
+                                if image_count > 1 {
+                                    span {
+                                        class: "prop-badge",
+                                        title: "Image tools below apply to Page {active_idx + 1}",
+                                        "P{active_idx + 1}"
+                                    }
+                                }
                                 button {
                                     class: "btn-small",
                                     disabled: busy,
-                                    title: "Rotate 90° counter-clockwise",
+                                    title: "Rotate selected image 90° counter-clockwise",
                                     onclick: rotate_ccw,
                                     "⟲ 90°"
                                 }
                                 button {
                                     class: "btn-small",
                                     disabled: busy,
-                                    title: "Rotate 90° clockwise",
+                                    title: "Rotate selected image 90° clockwise",
                                     onclick: rotate_cw,
                                     "⟳ 90°"
+                                }
+                                button {
+                                    class: "btn-small",
+                                    disabled: busy,
+                                    title: "Flip selected image horizontally",
+                                    onclick: flip_horizontal,
+                                    "⇄ Flip H"
+                                }
+                                button {
+                                    class: "btn-small",
+                                    disabled: busy,
+                                    title: "Flip selected image vertically",
+                                    onclick: flip_vertical,
+                                    "⇅ Flip V"
                                 }
                                 button {
                                     class: "btn-small",
@@ -2030,6 +2785,84 @@ pub fn Convert() -> Element {
                                     title: "Automatically detect tilt and straighten document lines",
                                     onclick: auto_deskew,
                                     "Auto Deskew"
+                                }
+                                button {
+                                    class: "btn-small",
+                                    disabled: busy,
+                                    title: "Apply crisp high-contrast B&W scan enhancement to this page",
+                                    onclick: enhance_scan,
+                                    "Scan B&W"
+                                }
+                                div { class: "shape-dropdown",
+                                    button {
+                                        class: if adjust_menu_open() { "btn-small active-accent" } else { "btn-small" },
+                                        disabled: busy,
+                                        title: "Adjust brightness and contrast for this image",
+                                        aria_haspopup: "dialog",
+                                        aria_expanded: "{adjust_menu_open()}",
+                                        onclick: move |_| adjust_menu_open.toggle(),
+                                        "Adjust ▾"
+                                    }
+                                    if adjust_menu_open() && !busy {
+                                        div {
+                                            class: "mode-backdrop",
+                                            onclick: move |_| adjust_menu_open.set(false),
+                                        }
+                                        div { class: "adjust-menu", role: "dialog", aria_label: "Brightness and contrast adjustments",
+                                            label { class: "adjust-row",
+                                                div { class: "adjust-label-row",
+                                                    span { "Brightness" }
+                                                    span { class: "pane-badge", "{brightness_val():+}" }
+                                                }
+                                                input {
+                                                    r#type: "range",
+                                                    min: "-80",
+                                                    max: "80",
+                                                    step: "5",
+                                                    value: "{brightness_val}",
+                                                    oninput: move |e| {
+                                                        if let Ok(v) = e.value().parse::<i32>() {
+                                                            brightness_val.set(v.clamp(-80, 80));
+                                                        }
+                                                    },
+                                                }
+                                            }
+                                            label { class: "adjust-row",
+                                                div { class: "adjust-label-row",
+                                                    span { "Contrast" }
+                                                    span { class: "pane-badge", "{contrast_val():+}" }
+                                                }
+                                                input {
+                                                    r#type: "range",
+                                                    min: "-60",
+                                                    max: "60",
+                                                    step: "5",
+                                                    value: "{contrast_val}",
+                                                    oninput: move |e| {
+                                                        if let Ok(v) = e.value().parse::<i32>() {
+                                                            contrast_val.set(v.clamp(-60, 60));
+                                                        }
+                                                    },
+                                                }
+                                            }
+                                            div { class: "adjust-actions",
+                                                button {
+                                                    class: "btn-small ghost",
+                                                    onclick: move |_| {
+                                                        brightness_val.set(0);
+                                                        contrast_val.set(0);
+                                                    },
+                                                    "Zero"
+                                                }
+                                                button {
+                                                    class: "btn-small primary",
+                                                    disabled: brightness_val() == 0 && contrast_val() == 0,
+                                                    onclick: apply_brightness_contrast,
+                                                    "Apply"
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 label { class: "prop-field", title: "Fine straighten angle (-15° to +15°)",
                                     span { class: "muted", "Angle" }
@@ -2059,7 +2892,7 @@ pub fn Convert() -> Element {
                                     button {
                                         class: "btn-small",
                                         disabled: busy,
-                                        title: "Show adjustable white crop box on the image",
+                                        title: "Show adjustable white crop box on this image",
                                         onclick: move |_| crop_mode.set(true),
                                         "Crop"
                                     }
@@ -2077,20 +2910,45 @@ pub fn Convert() -> Element {
                                         "Cancel"
                                     }
                                 }
-                                if img.modified {
+                                button {
+                                    class: "btn-small",
+                                    disabled: busy,
+                                    title: "Replace this specific page with another image file",
+                                    onclick: replace_active_image,
+                                    "Replace"
+                                }
+                                span { class: "editor-sep", aria_hidden: "true" }
+                                button {
+                                    class: "btn-small",
+                                    disabled: busy,
+                                    title: "Jump to Page {active_idx + 1} inside the multi-page Visual Editor",
+                                    onclick: move |_| open_page_visual_editor(active_idx),
+                                    "Visual Edit"
+                                }
+                                if img.page_html.is_some() {
+                                    button {
+                                        class: "btn-small ghost",
+                                        disabled: busy,
+                                        title: "Discard custom HTML edits on this page and use the image instead",
+                                        onclick: move |_| revert_page_to_image(active_idx),
+                                        "Revert to Image"
+                                    }
+                                }
+                                if img.modified || img.page_html.is_some() {
                                     span { class: "spacer" }
                                     button {
                                         class: "btn-small ghost",
                                         disabled: busy,
-                                        title: "Restore original unedited image",
+                                        title: "Restore original unedited image for this page",
                                         onclick: reset_image_edits,
                                         "Reset"
                                     }
                                 }
                             }
                         }
-                        div { class: "pane-body image-body",
-                            if let Some(img) = image.read().as_ref() {
+                        div {
+                            class: if has_images && !crop_mode() { "pane-body image-body image-doc-body" } else { "pane-body image-body" },
+                            if let Some(img) = current_img.as_ref() {
                                 if crop_mode() {
                                     div { class: "crop-container",
                                         div { id: "df-crop-stage", class: "crop-stage",
@@ -2110,17 +2968,123 @@ pub fn Convert() -> Element {
                                             }
                                         }
                                         span { class: "muted", style: "font-size:12px;",
-                                            "Drag the white box to move, or drag any corner/edge handle to resize, then click Apply Crop."
+                                            "Cropping Page {active_idx + 1}: drag the white box to move or resize handles, then click Apply Crop."
                                         }
                                     }
                                 } else {
-                                    img { src: "{img.preview}", alt: "Uploaded source document", draggable: false }
+                                    div {
+                                        class: "image-doc-feed",
+                                        role: "list",
+                                        aria_label: "All source document pages",
+                                        for (idx, item) in image_list.iter().enumerate() {
+                                            div {
+                                                key: "{item.id}",
+                                                class: if idx == active_idx { "image-page-card active" } else { "image-page-card" },
+                                                role: "listitem",
+                                                div { class: "image-page-card-header",
+                                                    button {
+                                                        class: "image-page-select-pill",
+                                                        disabled: busy,
+                                                        aria_current: if idx == active_idx { "page" } else { "false" },
+                                                        title: "Select Page {idx + 1} for image editing tools",
+                                                        onclick: move |_| select_image(idx),
+                                                        span { class: "image-thumb-num", "Page {idx + 1}" }
+                                                        span { class: "image-page-filename", "{item.file_name()}" }
+                                                    }
+                                                    if item.modified {
+                                                        span {
+                                                            class: "image-thumb-dot",
+                                                            title: "Image edited",
+                                                            aria_label: "Image edited",
+                                                        }
+                                                    }
+                                                    if item.page_html.is_some() {
+                                                        span {
+                                                            class: "image-thumb-html-tag",
+                                                            title: "Converted to editable HTML",
+                                                            "HTML"
+                                                        }
+                                                    }
+                                                    span { class: "spacer" }
+                                                    button {
+                                                        class: "btn-small image-card-convert",
+                                                        disabled: busy,
+                                                        title: if item.page_html.is_some() {
+                                                            format!("Re-convert Page {} with AI into editable HTML", idx + 1)
+                                                        } else {
+                                                            format!("Convert only Page {} with AI into editable HTML", idx + 1)
+                                                        },
+                                                        onclick: move |_| convert_page_at(idx),
+                                                        "Convert"
+                                                    }
+                                                    button {
+                                                        class: "btn-small",
+                                                        disabled: busy,
+                                                        title: "Edit Page {idx + 1} in Visual Edit",
+                                                        onclick: move |_| open_page_visual_editor(idx),
+                                                        "Edit"
+                                                    }
+                                                    button {
+                                                        class: "btn-small",
+                                                        disabled: busy,
+                                                        title: "Crop Page {idx + 1}",
+                                                        onclick: move |_| open_crop_for(idx),
+                                                        "Crop"
+                                                    }
+                                                    if image_count > 1 {
+                                                        button {
+                                                            class: "image-thumb-btn",
+                                                            disabled: busy || idx == 0,
+                                                            title: "Move Page {idx + 1} up",
+                                                            aria_label: "Move Page {idx + 1} up",
+                                                            onclick: move |_| move_image(idx, idx.saturating_sub(1)),
+                                                            "↑"
+                                                        }
+                                                        button {
+                                                            class: "image-thumb-btn",
+                                                            disabled: busy || idx + 1 >= image_count,
+                                                            title: "Move Page {idx + 1} down",
+                                                            aria_label: "Move Page {idx + 1} down",
+                                                            onclick: move |_| move_image(idx, idx + 1),
+                                                            "↓"
+                                                        }
+                                                    }
+                                                    button {
+                                                        class: "image-thumb-btn danger",
+                                                        disabled: busy,
+                                                        title: "Remove Page {idx + 1}",
+                                                        aria_label: "Remove Page {idx + 1}",
+                                                        onclick: move |_| remove_image(idx),
+                                                        "×"
+                                                    }
+                                                }
+                                                button {
+                                                    class: "image-page-canvas-btn",
+                                                    disabled: busy,
+                                                    title: "Click to select Page {idx + 1} for editing",
+                                                    onclick: move |_| select_image(idx),
+                                                    img {
+                                                        src: "{item.preview}",
+                                                        alt: "Page {idx + 1}: {item.file_name()}",
+                                                        draggable: false,
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        button {
+                                            class: "image-doc-add-btn",
+                                            disabled: busy,
+                                            title: "Add more images as new pages",
+                                            onclick: pick_images,
+                                            "+ Add More Images"
+                                        }
+                                    }
                                 }
                             } else {
                                 button {
                                     class: "empty-card",
                                     disabled: busy,
-                                    onclick: pick_image,
+                                    onclick: pick_images,
                                     div { class: "empty-icon", aria_hidden: "true",
                                         svg {
                                             width: "20",
@@ -2136,9 +3100,9 @@ pub fn Convert() -> Element {
                                             polyline { points: "21 15 16 10 5 21" }
                                         }
                                     }
-                                    span { class: "empty-title", "Select, drop, or paste an image" }
-                                    span { class: "empty-desc", "Choose a scanned invoice, receipt, or document, drag & drop a file here, or press Ctrl+V." }
-                                    span { class: "empty-formats", "PNG · JPG · WEBP · TIFF · BMP · CTRL+V" }
+                                    span { class: "empty-title", "Select, drop, or paste images" }
+                                    span { class: "empty-desc", "Add one or multiple scanned pages, edit each image individually, reorder pages, and export a multi-page PDF." }
+                                    span { class: "empty-formats", "MULTI-PAGE · PNG · JPG · WEBP · TIFF · BMP · CTRL+V" }
                                 }
                             }
                         }
@@ -2287,7 +3251,10 @@ pub fn Convert() -> Element {
                                     class: if tab() == Tab::Edit { "tab active" } else { "tab" },
                                     role: "tab",
                                     aria_selected: "{tab() == Tab::Edit}",
-                                    onclick: move |_| tab.set(Tab::Edit),
+                                    onclick: move |_| {
+                                        image_pdf_auto_sync.set(false);
+                                        tab.set(Tab::Edit);
+                                    },
                                     "Visual Edit"
                                 }
                             }
@@ -2349,7 +3316,7 @@ pub fn Convert() -> Element {
                                 span { class: "empty-title", "No HTML output yet" }
                                 span { class: "empty-desc",
                                     match mode() {
-                                        Mode::ImageToPdf => "Open, drop, or paste an image and click Convert to HTML. Once generated, Visual Edit, AI Refine, and PDF export will unlock.",
+                                        Mode::ImageToPdf => "Add one or more images, edit each page individually, then click Build Image PDF, Convert to HTML, or Export PDF directly.",
                                         Mode::PromptToPdf => "Enter a document prompt and click Generate HTML. Once generated, Visual Edit, AI Refine, and PDF export will unlock.",
                                         Mode::PdfToHtml => "Open or drop a PDF and click Quick Extract HTML or Convert Page (AI). Once generated, Visual Edit and PDF export will unlock.",
                                     }
@@ -2358,14 +3325,17 @@ pub fn Convert() -> Element {
                         } else if tab() == Tab::Preview {
                             iframe { class: "preview", srcdoc: "{html}", title: "HTML document preview" }
                         } else if tab() == Tab::Edit {
-                            VisualEditor { html, busy, status }
+                            VisualEditor { html, busy, status, scroll_target: editor_scroll_target }
                         } else {
                             textarea {
                                 class: "editor",
                                 aria_label: "HTML source code",
                                 spellcheck: false,
                                 value: "{html}",
-                                oninput: move |e| html.set(e.value()),
+                                oninput: move |e| {
+                                    image_pdf_auto_sync.set(false);
+                                    html.set(e.value());
+                                },
                             }
                         }
                     }
@@ -2462,5 +3432,57 @@ pub fn Convert() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_index_tracks_swapped_and_removed_pages() {
+        assert_eq!(active_index_after_swap(1, 1, 2), 2);
+        assert_eq!(active_index_after_swap(2, 1, 2), 1);
+        assert_eq!(active_index_after_swap(0, 1, 2), 0);
+
+        assert_eq!(active_index_after_remove(0, 0, 0), 0);
+        assert_eq!(active_index_after_remove(2, 2, 2), 1);
+        assert_eq!(active_index_after_remove(2, 0, 2), 1);
+        assert_eq!(active_index_after_remove(1, 2, 2), 1);
+    }
+
+    #[test]
+    fn assemble_images_document_preserves_page_order_and_edits() {
+        let img1 = make_loaded_image(PathBuf::from("page_one.png"), vec![1, 2, 3]);
+        let img2 = make_loaded_image(PathBuf::from("page_two.jpg"), vec![4, 5, 6]);
+        let edited2 = update_loaded_image_bytes(&img2, vec![9, 9, 9], true);
+        assert!(edited2.modified);
+        assert_eq!(edited2.id, img2.id);
+
+        let html = assemble_images_document(&[img1, edited2], &PageSetup::default());
+        let p1_pos = html.find(r#"data-page="1""#).unwrap();
+        let p2_pos = html.find(r#"data-page="2""#).unwrap();
+        assert!(p1_pos < p2_pos);
+        assert!(html.contains(r#"alt="page_one.png""#));
+        assert!(html.contains(r#"alt="page_two.jpg""#));
+    }
+
+    #[test]
+    fn assemble_images_document_combines_edited_page_html_with_other_images() {
+        let img1 = make_loaded_image(PathBuf::from("cover.png"), vec![1, 2, 3]);
+        let mut img2 = make_loaded_image(PathBuf::from("invoice.png"), vec![4, 5, 6]);
+        img2.page_html = Some(
+            "<!DOCTYPE html><html><head><style>.tot{font-weight:700;}</style></head><body><p class=\"tot\">Total: $100</p></body></html>"
+                .to_string(),
+        );
+        let img3 = make_loaded_image(PathBuf::from("receipt.png"), vec![7, 8, 9]);
+
+        let html = assemble_images_document(&[img1, img2, img3], &PageSetup::default());
+        assert!(html.contains(r#"class="pdf-page img-pdf-page" data-page="1""#));
+        assert!(html.contains(r#"class="pdf-page html-pdf-page" data-page="2""#));
+        assert!(html.contains(r#"class="pdf-page img-pdf-page" data-page="3""#));
+        assert!(html.contains("Total: $100"));
+        assert!(html.contains(r#"alt="cover.png""#));
+        assert!(html.contains(r#"alt="receipt.png""#));
     }
 }

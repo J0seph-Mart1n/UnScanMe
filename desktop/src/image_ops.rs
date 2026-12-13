@@ -26,6 +26,84 @@ pub fn rotate_90_ccw(bytes: &[u8]) -> Result<Vec<u8>> {
     encode_png(&img.rotate270())
 }
 
+pub fn flip_horizontal(bytes: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(bytes).context("unsupported or corrupt image")?;
+    encode_png(&img.fliph())
+}
+
+pub fn flip_vertical(bytes: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(bytes).context("unsupported or corrupt image")?;
+    encode_png(&img.flipv())
+}
+
+/// Adjust brightness (`-100..=100`) and contrast (`-100.0..=100.0`) of an image.
+pub fn adjust_brightness_contrast(
+    bytes: &[u8],
+    brightness: i32,
+    contrast: f32,
+) -> Result<Vec<u8>> {
+    if !contrast.is_finite() {
+        bail!("invalid contrast value");
+    }
+    let mut img = image::load_from_memory(bytes).context("unsupported or corrupt image")?;
+    let b = brightness.clamp(-100, 100);
+    let c = contrast.clamp(-100.0, 100.0);
+    if b != 0 {
+        img = img.brighten(b);
+    }
+    if c.abs() >= 0.5 {
+        img = img.adjust_contrast(c);
+    }
+    encode_png(&img)
+}
+
+/// Enhance a photographed or scanned document into a clean, high-contrast grayscale page.
+/// Uses adaptive percentile level stretching so paper backgrounds brighten to white while ink stays crisp.
+pub fn enhance_scan(bytes: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(bytes).context("unsupported or corrupt image")?;
+    let gray = img.to_luma8();
+    let (w, h) = gray.dimensions();
+    if w == 0 || h == 0 {
+        bail!("cannot enhance an empty image");
+    }
+
+    let mut hist = [0u64; 256];
+    for p in gray.pixels() {
+        hist[p.0[0] as usize] += 1;
+    }
+
+    let total = (w as u64) * (h as u64);
+    let low_target = (total as f64 * 0.03) as u64;
+    let high_target = (total as f64 * 0.85) as u64;
+
+    let mut acc = 0u64;
+    let mut black_pt = 0u8;
+    let mut white_pt = 255u8;
+    let mut found_low = false;
+    for (level, &count) in hist.iter().enumerate() {
+        acc += count;
+        if !found_low && acc >= low_target {
+            black_pt = level as u8;
+            found_low = true;
+        }
+        if acc >= high_target {
+            white_pt = level as u8;
+            break;
+        }
+    }
+
+    let span = (white_pt as f32 - black_pt as f32).max(16.0);
+    let mut out = RgbaImage::new(w, h);
+    for (x, y, p) in gray.enumerate_pixels() {
+        let norm = ((p.0[0] as f32 - black_pt as f32) / span).clamp(0.0, 1.0);
+        // Gentle S-curve / gamma lift to whiten light paper shadows while keeping text legible
+        let v = (norm.powf(0.85) * 255.0).round().clamp(0.0, 255.0) as u8;
+        out.put_pixel(x, y, Rgba([v, v, v, 255]));
+    }
+
+    encode_png(&DynamicImage::ImageRgba8(out))
+}
+
 /// Crop an image using normalized coordinates `(x, y, w, h)` in `[0.0, 1.0]`.
 pub fn crop_normalized(bytes: &[u8], x: f32, y: f32, w: f32, h: f32) -> Result<Vec<u8>> {
     if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
@@ -300,6 +378,55 @@ mod tests {
         // After deskewing, remaining skew should be near zero
         let residual = estimate_skew_angle(&fixed).unwrap();
         assert!(residual.abs() <= 0.6, "expected residual near 0, got {residual}");
+    }
+
+    #[test]
+    fn flip_horizontal_mirrors_pixels_and_keeps_dimensions() {
+        let mut img = RgbaImage::from_pixel(40, 20, Rgba([255, 255, 255, 255]));
+        img.put_pixel(2, 5, Rgba([10, 20, 30, 255]));
+        let png = encode_png(&DynamicImage::ImageRgba8(img)).unwrap();
+
+        let flipped = flip_horizontal(&png).unwrap();
+        assert_eq!(image_dimensions(&flipped).unwrap(), (40, 20));
+        let decoded = image::load_from_memory(&flipped).unwrap().to_rgba8();
+        assert_eq!(decoded.get_pixel(37, 5).0, [10, 20, 30, 255]);
+        assert_eq!(decoded.get_pixel(2, 5).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn flip_vertical_and_brightness_contrast_work() {
+        let mut img = RgbaImage::from_pixel(30, 20, Rgba([100, 100, 100, 255]));
+        img.put_pixel(4, 1, Rgba([20, 40, 60, 255]));
+        let png = encode_png(&DynamicImage::ImageRgba8(img)).unwrap();
+
+        let flipped = flip_vertical(&png).unwrap();
+        assert_eq!(image_dimensions(&flipped).unwrap(), (30, 20));
+        let dec = image::load_from_memory(&flipped).unwrap().to_rgba8();
+        assert_eq!(dec.get_pixel(4, 18).0, [20, 40, 60, 255]);
+
+        let brighter = adjust_brightness_contrast(&png, 40, 10.0).unwrap();
+        let b_dec = image::load_from_memory(&brighter).unwrap().to_rgba8();
+        assert!(b_dec.get_pixel(15, 10).0[0] > 120);
+        assert!(adjust_brightness_contrast(&png, 0, f32::NAN).is_err());
+    }
+
+    #[test]
+    fn enhance_scan_brightens_gray_paper_and_preserves_dark_ink() {
+        let mut img = RgbaImage::from_pixel(60, 60, Rgba([185, 182, 175, 255]));
+        for y in 20..40 {
+            for x in 10..50 {
+                img.put_pixel(x, y, Rgba([40, 40, 40, 255]));
+            }
+        }
+        let png = encode_png(&DynamicImage::ImageRgba8(img)).unwrap();
+        let enhanced = enhance_scan(&png).unwrap();
+        assert_eq!(image_dimensions(&enhanced).unwrap(), (60, 60));
+
+        let decoded = image::load_from_memory(&enhanced).unwrap().to_rgba8();
+        // Paper background should be stretched to pure white
+        assert!(decoded.get_pixel(2, 2).0[0] >= 245);
+        // Dark ink block should stay dark
+        assert!(decoded.get_pixel(25, 25).0[0] <= 20);
     }
 
     #[test]

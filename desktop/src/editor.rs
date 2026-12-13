@@ -67,6 +67,7 @@ pub enum EditorCommand {
     Reorder { direction: LayerDirection },
     Undo,
     Redo,
+    ScrollToElement { id: String },
     FlushHtml,
     Shutdown,
 }
@@ -154,6 +155,7 @@ mod tests {
             EditorCommand::TableAction { action: TableActionKind::ToggleHeader },
             EditorCommand::ToggleFormat { cmd: FormatCommand::Bold },
             EditorCommand::Reorder { direction: LayerDirection::Forward },
+            EditorCommand::ScrollToElement { id: "df-page-2".into() },
             EditorCommand::Shutdown,
         ];
         for cmd in cmds {
