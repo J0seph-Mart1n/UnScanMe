@@ -112,7 +112,7 @@ export function FaqSection() {
                 <ul>
                   <li>
                     <a
-                      href={`${GITHUB_RELEASES_DOWNLOAD_BASE}/UnScanMe-Setup-0.1.0-x64.exe`}
+                      href={`${GITHUB_RELEASES_DOWNLOAD_BASE}/UnScanMe-Setup-0.1.1-x64.exe`}
                       rel="noopener noreferrer"
                     >
                       Windows (.exe)
@@ -120,7 +120,7 @@ export function FaqSection() {
                   </li>
                   <li>
                     <a
-                      href={`${GITHUB_RELEASES_DOWNLOAD_BASE}/UnScanMe-0.1.0-universal.dmg`}
+                      href={`${GITHUB_RELEASES_DOWNLOAD_BASE}/UnScanMe-0.1.1-universal.dmg`}
                       rel="noopener noreferrer"
                     >
                       macOS (.dmg)
@@ -128,8 +128,8 @@ export function FaqSection() {
                   </li>
                   <li>
                     <a
-                      href="/downloads/UnScanMe-Installer-0.1.0-linux-x86_64"
-                      download="UnScanMe-Installer-0.1.0-linux-x86_64"
+                      href="/downloads/UnScanMe-Installer-0.1.1-linux-x86_64"
+                      download="UnScanMe-Installer-0.1.1-linux-x86_64"
                     >
                       Linux Installer
                     </a>

@@ -130,17 +130,17 @@ static const char PS_INSTALLER_SCRIPT[] =
     "$RegKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\UnScanMe'\r\n"
     "New-Item -Path $RegKey -Force | Out-Null\r\n"
     "Set-ItemProperty -Path $RegKey -Name DisplayName -Value 'UnScanMe'\r\n"
-    "Set-ItemProperty -Path $RegKey -Name DisplayVersion -Value '0.1.0'\r\n"
+    "Set-ItemProperty -Path $RegKey -Name DisplayVersion -Value '0.1.1'\r\n"
     "Set-ItemProperty -Path $RegKey -Name Publisher -Value 'UnScanMe'\r\n"
     "Set-ItemProperty -Path $RegKey -Name InstallLocation -Value $InstallDir\r\n"
     "Set-ItemProperty -Path $RegKey -Name UninstallString -Value \"powershell.exe -NoProfile -Command `\"Remove-Item -Recurse -Force '$InstallDir'`\"\"\r\n"
     "if (Test-Path $ExePath) { Start-Process -FilePath $ExePath }\r\n";
 
 void WINAPI WinMainCRTStartup(void) {
-    const wchar_t *title = L"UnScanMe Setup (v0.1.0)";
+    const wchar_t *title = L"UnScanMe Setup (v0.1.1)";
     int choice = MessageBoxW(
         NULL,
-        L"Install UnScanMe v0.1.0 on your computer?\n\n"
+        L"Install UnScanMe v0.1.1 on your computer?\n\n"
         L"UnScanMe will be installed to your Programs folder with Desktop and Start Menu shortcuts.",
         title,
         MB_OKCANCEL | MB_ICONINFORMATION

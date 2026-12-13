@@ -246,10 +246,10 @@ export const PLATFORM_DOWNLOADS: PlatformDownload[] = [
     title: "Windows",
     subtitle: "Windows 10 & 11 (64-bit)",
     buttonLabel: "Download for Windows (.exe)",
-    href: `${GITHUB_RELEASES_DOWNLOAD_BASE}/UnScanMe-Setup-0.1.0-x64.exe`,
-    fileName: "UnScanMe-Setup-0.1.0-x64.exe",
+    href: `${GITHUB_RELEASES_DOWNLOAD_BASE}/UnScanMe-Setup-0.1.1-x64.exe`,
+    fileName: "UnScanMe-Setup-0.1.1-x64.exe",
     steps: [
-      "Double-click UnScanMe-Setup-0.1.0-x64.exe.",
+      "Double-click UnScanMe-Setup-0.1.1-x64.exe.",
       "Follow the native setup wizard to install UnScanMe.",
     ],
   },
@@ -258,10 +258,10 @@ export const PLATFORM_DOWNLOADS: PlatformDownload[] = [
     title: "macOS",
     subtitle: "Apple Silicon & Intel",
     buttonLabel: "Download for macOS (.dmg)",
-    href: `${GITHUB_RELEASES_DOWNLOAD_BASE}/UnScanMe-0.1.0-universal.dmg`,
-    fileName: "UnScanMe-0.1.0-universal.dmg",
+    href: `${GITHUB_RELEASES_DOWNLOAD_BASE}/UnScanMe-0.1.1-universal.dmg`,
+    fileName: "UnScanMe-0.1.1-universal.dmg",
     steps: [
-      "Open UnScanMe-0.1.0-universal.dmg.",
+      "Open UnScanMe-0.1.1-universal.dmg.",
       "Drag UnScanMe.app into your Applications folder.",
     ],
   },
@@ -270,14 +270,14 @@ export const PLATFORM_DOWNLOADS: PlatformDownload[] = [
     title: "Linux",
     subtitle: "Ubuntu, Debian, Mint, Fedora & Arch",
     buttonLabel: "Download Linux Installer",
-    href: "/downloads/UnScanMe-Installer-0.1.0-linux-x86_64",
-    fileName: "UnScanMe-Installer-0.1.0-linux-x86_64",
+    href: "/downloads/UnScanMe-Installer-0.1.1-linux-x86_64",
+    fileName: "UnScanMe-Installer-0.1.1-linux-x86_64",
     steps: [
       "Allow executing in Properties (or run the command below).",
       "Installer adds your app menu entry and launches UnScanMe.",
     ],
     commandHint:
-      "chmod +x ~/Downloads/UnScanMe-Installer-0.1.0-linux-x86_64 && ~/Downloads/UnScanMe-Installer-0.1.0-linux-x86_64",
+      "chmod +x ~/Downloads/UnScanMe-Installer-0.1.1-linux-x86_64 && ~/Downloads/UnScanMe-Installer-0.1.1-linux-x86_64",
   },
 ];
 

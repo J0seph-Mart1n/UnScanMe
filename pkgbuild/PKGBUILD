@@ -1,6 +1,6 @@
 # Maintainer: Joseph Martin <jmkl0987@gmail.com>
 pkgname=unscanme
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='UnScanMe: convert document images, prompts, and PDFs to editable HTML5 & vector PDF locally'
 arch=('x86_64' 'aarch64')

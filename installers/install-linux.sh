@@ -2,7 +2,7 @@
 # Universal cross-distro installer for UnScanMe (Debian, Ubuntu, Mint, Fedora, Arch, openSUSE, etc.)
 set -euo pipefail
 
-VERSION="0.1.0"
+VERSION="0.1.1"
 REPO_URL="https://github.com/J0seph-Mart1n/ImgToPdf-Rust"
 RELEASE_API="https://api.github.com/repos/J0seph-Mart1n/ImgToPdf-Rust/releases/latest"
 BIN_FILE="UnScanMe-Installer-${VERSION}-linux-x86_64"

@@ -29,7 +29,7 @@ export default function ShowcasePage() {
         name: "UnScanMe",
         applicationCategory: "ProductivityApplication",
         operatingSystem: "Windows 10, Windows 11, macOS, Linux",
-        softwareVersion: "0.1.0",
+        softwareVersion: "0.1.1",
         url: "https://unscanme.vercel.app/",
         isPartOf: { "@id": "https://unscanme.vercel.app/#website" },
         downloadUrl: "https://github.com/J0seph-Mart1n/ImgToPdf-Rust/releases/latest",
@@ -106,7 +106,7 @@ export default function ShowcasePage() {
                 titleComponent={
                   <div className="hero-inner">
                     <div className="hero-badge">
-                      <span>UnScanMe · v0.1.0</span>
+                      <span>UnScanMe · v0.1.1</span>
                       <SparklesIcon className="hero-badge-spark" />
                     </div>
 

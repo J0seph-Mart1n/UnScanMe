@@ -1,6 +1,6 @@
 [package]
 name = "unscanme"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Joseph Martin <jmkl0987@gmail.com>"]
 edition = "2021"
 

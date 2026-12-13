@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 Builds double-clickable desktop installers:
-  1. web/public/downloads/UnScanMe-Setup-0.1.0-x64.exe      (Win32 PE32+ GUI executable)
-  2. web/public/downloads/UnScanMe-0.1.0-universal.dmg      (UDIF macOS disk image)
-  3. web/public/downloads/UnScanMe-Installer-0.1.0-linux-x86_64 (Linux ELF GUI installer)
+  1. web/public/downloads/UnScanMe-Setup-0.1.1-x64.exe      (Win32 PE32+ GUI executable)
+  2. web/public/downloads/UnScanMe-0.1.1-universal.dmg      (UDIF macOS disk image)
+  3. web/public/downloads/UnScanMe-Installer-0.1.1-linux-x86_64 (Linux ELF GUI installer)
 """
 
 from __future__ import annotations
@@ -31,9 +31,9 @@ LINUX_SVG_PATH = ROOT / "pkgbuild" / "unscanme.svg"
 LINUX_DESKTOP_PATH = ROOT / "pkgbuild" / "unscanme.desktop"
 LINUX_RELEASE_APP = ROOT / "desktop" / "target" / "dx" / "unscanme" / "release" / "linux" / "app"
 
-WINDOWS_EXE_NAME = "UnScanMe-Setup-0.1.0-x64.exe"
-MACOS_DMG_NAME = "UnScanMe-0.1.0-universal.dmg"
-LINUX_BIN_NAME = "UnScanMe-Installer-0.1.0-linux-x86_64"
+WINDOWS_EXE_NAME = "UnScanMe-Setup-0.1.1-x64.exe"
+MACOS_DMG_NAME = "UnScanMe-0.1.1-universal.dmg"
+LINUX_BIN_NAME = "UnScanMe-Installer-0.1.1-linux-x86_64"
 
 DEF_FILES = {
     "kernel32.def": """LIBRARY kernel32.dll
@@ -62,7 +62,7 @@ ShellExecuteExW
 
 MANIFEST_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.1.0.0" processorArchitecture="amd64" name="UnScanMe.Setup" type="win32"/>
+  <assemblyIdentity version="0.1.1.0" processorArchitecture="amd64" name="UnScanMe.Setup" type="win32"/>
   <description>UnScanMe Local Document Workbench Installer</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -101,9 +101,9 @@ MACOS_INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>0.1.1</string>
   <key>CFBundleVersion</key>
-  <string>0.1.0</string>
+  <string>0.1.1</string>
   <key>LSMinimumSystemVersion</key>
   <string>11.0</string>
   <key>NSHighResolutionCapable</key>
@@ -569,6 +569,9 @@ def main() -> None:
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     for obsolete in (
+        "UnScanMe-Setup-0.1.0-x64.exe",
+        "UnScanMe-0.1.0-universal.dmg",
+        "UnScanMe-Installer-0.1.0-linux-x86_64",
         "i-hate-scans-Setup-0.1.0-x64.exe",
         "i-hate-scans-0.1.0-universal.dmg",
         "i-hate-scans-Installer-0.1.0-linux-x86_64",

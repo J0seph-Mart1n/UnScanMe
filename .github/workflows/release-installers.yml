@@ -25,12 +25,12 @@ jobs:
           dx bundle --desktop --release --package-types nsis --out-dir ../dist/windows
           $exe = Get-ChildItem ../dist/windows -Recurse -Filter *.exe | Select-Object -First 1
           if (-not $exe) { throw "No NSIS .exe installer generated under dist/windows" }
-          $dest = Join-Path (Resolve-Path ../dist/windows) "UnScanMe-Setup-0.1.0-x64.exe"
+          $dest = Join-Path (Resolve-Path ../dist/windows) "UnScanMe-Setup-0.1.1-x64.exe"
           if ($exe.FullName -ne $dest) { Copy-Item $exe.FullName $dest -Force }
       - uses: actions/upload-artifact@v4
         with:
           name: unscanme-windows-installer
-          path: dist/windows/UnScanMe-Setup-0.1.0-x64.exe
+          path: dist/windows/UnScanMe-Setup-0.1.1-x64.exe
 
   macos-installer:
     name: macOS Disk Image (.dmg)
@@ -46,12 +46,12 @@ jobs:
           dx bundle --desktop --release --package-types dmg --out-dir ../dist/macos
           DMG_FILE="$(find ../dist/macos -name '*.dmg' | head -n1)"
           if [ -z "$DMG_FILE" ]; then echo "No .dmg installer generated under dist/macos" >&2; exit 1; fi
-          DEST="../dist/macos/UnScanMe-0.1.0-universal.dmg"
+          DEST="../dist/macos/UnScanMe-0.1.1-universal.dmg"
           if [ "$DMG_FILE" != "$DEST" ]; then cp "$DMG_FILE" "$DEST"; fi
       - uses: actions/upload-artifact@v4
         with:
           name: unscanme-macos-installer
-          path: dist/macos/UnScanMe-0.1.0-universal.dmg
+          path: dist/macos/UnScanMe-0.1.1-universal.dmg
 
   linux-universal-installer:
     name: Linux Universal Installer

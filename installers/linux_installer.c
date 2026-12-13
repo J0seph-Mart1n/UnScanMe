@@ -89,7 +89,7 @@ static void gui_notify(const char *msg, int is_error) {
         char *args[] = {
             "zenity",
             is_error ? "--error" : "--info",
-            "--title=UnScanMe Installer v0.1.0",
+            "--title=UnScanMe Installer v0.1.1",
             text_arg,
             NULL
         };
@@ -100,7 +100,7 @@ static void gui_notify(const char *msg, int is_error) {
             is_error ? "--error" : "--msgbox",
             (char *)msg,
             "--title",
-            "UnScanMe Installer v0.1.0",
+            "UnScanMe Installer v0.1.1",
             NULL
         };
         run_cmd_quiet(args);
@@ -115,7 +115,7 @@ static int gui_confirm(void) {
         char *args[] = {
             "zenity",
             "--question",
-            "--title=UnScanMe Installer v0.1.0",
+            "--title=UnScanMe Installer v0.1.1",
             "--text=Install UnScanMe on your computer?",
             "--ok-label=Install",
             NULL
@@ -128,7 +128,7 @@ static int gui_confirm(void) {
             "--yesno",
             "Install UnScanMe on your computer?",
             "--title",
-            "UnScanMe Installer v0.1.0",
+            "UnScanMe Installer v0.1.1",
             NULL
         };
         return run_cmd_quiet(args) == 0;
@@ -186,7 +186,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-launch") == 0) no_launch = 1;
         else if (strcmp(argv[i], "--no-desktop-update") == 0) update_desktop = 0;
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("UnScanMe 0.1.0 Universal Linux Installer\n"
+            printf("UnScanMe 0.1.1 Universal Linux Installer\n"
                    "Usage: %s [--user | --system | --uninstall | --quiet | --no-launch]\n", argv[0]);
             return 0;
         }
