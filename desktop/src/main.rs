@@ -33,14 +33,21 @@ const FAVICON: Asset = asset!("/assets/favicon.ico");
 const MAIN_CSS: Asset = asset!("/assets/styling/main.css");
 
 fn main() {
-    use dioxus::desktop::{Config, LogicalSize, WindowBuilder};
+    use dioxus::desktop::{tao::window::Theme, Config, LogicalSize, WindowBuilder};
 
     let window = WindowBuilder::new()
         .with_title("UnScanMe")
-        .with_inner_size(LogicalSize::new(1300.0, 880.0));
+        .with_inner_size(LogicalSize::new(1300.0, 880.0))
+        .with_decorations(false)
+        .with_theme(Some(Theme::Dark));
 
     dioxus::LaunchBuilder::desktop()
-        .with_cfg(Config::new().with_window(window).with_menu(None))
+        .with_cfg(
+            Config::new()
+                .with_window(window)
+                .with_menu(None)
+                .with_background_color((5, 7, 6, 255)),
+        )
         .launch(App);
 }
 
